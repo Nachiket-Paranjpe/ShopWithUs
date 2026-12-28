@@ -1,0 +1,22 @@
+{
+  "name": "quicksync",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "packages/shared",
+    "apps/server",
+    "apps/web"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspaces --if-present",
+    "dev:server": "npm run dev -w @quicksync/server",
+    "dev:web": "npm run dev -w @quicksync/web",
+    "build": "npm run build -w @quicksync/shared && npm run build -w @quicksync/server && npm run build -w @quicksync/web",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0"
+  }
+}
