@@ -28,7 +28,7 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     outputs:
-      image: ${{ steps.meta.outputs.tags }}
+      image: ${{ steps.image_ref.outputs.image }}
     steps:
       - uses: actions/checkout@v4
       - uses: docker/login-action@v3
@@ -49,6 +49,12 @@ jobs:
           file: ./Dockerfile
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+      # Emit single immutable sha- tag so Azure Container Apps always creates a new revision.
+      - id: image_ref
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          OWNER_LC="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "image=ghcr.io/${OWNER_LC}/shopwithus-azure:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
   what-if-and-staging:
     needs: build-and-push
@@ -59,12 +65,21 @@ jobs:
       - uses: actions/checkout@v4
       - uses: azure/login@v2
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - name: Bicep What-If (Staging)
         run: |
           az deployment sub what-if \
+            --location centralindia \
+            --template-file infra/main.bicep \
+            --parameters environmentName=staging \
+              containerImage="${{ needs.build-and-push.outputs.image }}" \
+              vaultKey="${{ secrets.QUICKSYNC_VAULT_KEY }}"
+      - name: Deploy Staging Revision
+        run: |
+          az deployment sub create \
+            --name "shopwithus-staging-deploy" \
             --location centralindia \
             --template-file infra/main.bicep \
             --parameters environmentName=staging \

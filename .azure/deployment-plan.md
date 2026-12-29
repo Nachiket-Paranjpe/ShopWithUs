@@ -28,3 +28,11 @@
 - **Bicep Compilation (`az bicep build --file infra/main.bicep`):** Passed with 0 errors and 0 secret-output warnings.
 - **Static RBAC Check:** `Cosmos DB Built-in Data Contributor` (`00000000-0000-0000-0000-000000000002`) assigned to User-Assigned Managed Identity (`identity.outputs.principalId`) with `disableLocalAuth: true`.
 - **Application Build & Tests:** `npm run typecheck` (0 errors), `npm test` (57/57 passed), `npm run build` (passed).
+
+## 4. Phase 3 Deployment Learnings & Live Staging Verification
+- **GHCR Visibility:** Newly pushed `ghcr.io` packages default to Private even in public repos (`401` on ACA pull); set package visibility to **Public** once in GitHub Packages settings for `$0.00` anonymous pulls.
+- **ACA Multiple Revision Mode:** `stickySessions` is incompatible with `activeRevisionsMode: 'Multiple'` (`ContainerAppInvalidIngressStickySessionRevisionMode`). Because sessions/carts/locks live in Cosmos DB, `stickySessions` is omitted so `Multiple` mode works cleanly for staging rollouts.
+- **Cosmos DB Least-Privilege RBAC (`substatus: 5300`):** `Cosmos DB Built-in Data Contributor` is data-plane only and blocks runtime `createIfNotExists()`. All 4 containers (`user_data`, `sessions_lookup`, `oauth_state_lookup`, `public_price_snapshots`) are provisioned via `infra/modules/cosmos-db.bicep`, and `db.cosmos.ts` uses direct data-plane references under Managed Identity.
+- **Cosmos DB Queries:** Avoid multi-field `ORDER BY` without composite indexes; sort per-user documents in application memory.
+- **Immutable Tags:** Pass `sha-<short>` image tags to ACA so every CI push triggers a new revision cleanly.
+- **Live Staging Endpoint:** `https://ca-shopwithus-h3fkduy4.graysky-fafdc727.centralindia.azurecontainerapps.io` (`rg-shopwithus-staging`, verified `GET /` `200`, `/api/health` `ok: true`, `/api/ready` `ready: true`, and two-user isolation smoke test).
