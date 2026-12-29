@@ -609,7 +609,7 @@ app.get('/api/catalog', async (c) => {
       const snapshots = defaultLoc?.pincode
         ? await dbStore.listPublicPriceSnapshots(activeProvider, defaultLoc.pincode)
         : [];
-      const fallback = buildGuestCatalog({ provider: activeProvider, snapshots, q, category });
+      const fallback = buildGuestCatalog({ provider: activeProvider, snapshots, q, category, page });
       return c.json({
         groups: fallback.groups,
         categories: fallback.categories,
@@ -619,8 +619,8 @@ app.get('/api/catalog', async (c) => {
           zeptoLive: false,
           priceSource: fallback.priceSource,
           zeptoError,
-          page: 0,
-          hasMore: false,
+          page: fallback.page,
+          hasMore: fallback.hasMore,
           categoryCounts: fallback.categoryCounts,
           partialFailures: 1,
           zeptoAddressLabel: defaultLoc?.label ?? null,
@@ -635,7 +635,7 @@ app.get('/api/catalog', async (c) => {
   const snapshots = defaultLoc?.pincode
     ? await dbStore.listPublicPriceSnapshots(activeProvider, defaultLoc.pincode)
     : [];
-  const guest = buildGuestCatalog({ provider: activeProvider, snapshots, q, category });
+  const guest = buildGuestCatalog({ provider: activeProvider, snapshots, q, category, page });
   const sortedGuest = [...guest.groups];
   switch (sort) {
     case 'lowest_price':
@@ -663,8 +663,8 @@ app.get('/api/catalog', async (c) => {
       zeptoLive: false,
       priceSource: guest.priceSource,
       zeptoError: null,
-      page: 0,
-      hasMore: false,
+      page: guest.page,
+      hasMore: guest.hasMore,
       categoryCounts: guest.categoryCounts,
       zeptoAddressLabel: defaultLoc?.label ?? null,
       zeptoPostalCode: defaultLoc?.pincode ?? null,

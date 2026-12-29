@@ -1274,20 +1274,20 @@ const liveCatalogCache = new Map<
 >();
 
 export const ZEPTO_CATEGORY_QUERIES: Record<string, string[]> = {
-  'fruits & vegetables': ['tomato', 'onion', 'potato', 'banana', 'apple', 'coriander'],
-  'dairy, bread & eggs': ['milk', 'paneer', 'curd', 'butter', 'bread', 'eggs'],
-  'atta, rice, oil & dals': ['atta', 'basmati rice', 'toor dal', 'sunflower oil', 'sugar', 'salt'],
-  'masala & dry fruits': ['turmeric powder', 'garam masala', 'jeera', 'almonds', 'cashews', 'raisins'],
-  'breakfast & instant food': ['oats', 'cornflakes', 'maggi', 'pasta', 'peanut butter', 'jam'],
-  'snacks & munchies': ['chips', 'namkeen', 'biscuits', 'popcorn', 'makhana', 'kurkure'],
-  'cold drinks & juices': ['coca cola', 'sprite', 'orange juice', 'coconut water', 'soda', 'lassi'],
-  'tea, coffee & health': ['tata tea', 'coffee', 'green tea', 'bournvita', 'protein'],
-  'bakery & sweet tooth': ['chocolate', 'cake', 'cookies', 'ice cream', 'rusk'],
-  'sauces & spreads': ['ketchup', 'mayonnaise', 'soy sauce', 'pickle', 'cheese spread'],
-  'cleaning & household': ['detergent', 'dishwash', 'floor cleaner', 'garbage bag', 'tissue'],
-  'personal care & bath': ['bath soap', 'shampoo', 'toothpaste', 'face wash', 'handwash'],
-  'baby care': ['diapers', 'baby wipes', 'baby soap', 'baby lotion'],
-  'frozen & non-veg': ['frozen peas', 'chicken', 'fish', 'nuggets', 'sweet corn'],
+  'fruits & vegetables': ['tomato', 'onion', 'potato', 'banana', 'apple', 'coriander', 'carrot', 'cucumber'],
+  'dairy, bread & eggs': ['milk', 'paneer', 'curd', 'butter', 'bread', 'eggs', 'cheese', 'ghee'],
+  'atta, rice, oil & dals': ['atta', 'basmati rice', 'toor dal', 'sunflower oil', 'sugar', 'salt', 'moong dal', 'besan'],
+  'masala & dry fruits': ['turmeric powder', 'garam masala', 'jeera', 'almonds', 'cashews', 'raisins', 'chilli powder', 'makhana'],
+  'breakfast & instant food': ['oats', 'cornflakes', 'maggi', 'pasta', 'peanut butter', 'jam', 'muesli', 'dosa batter'],
+  'snacks & munchies': ['chips', 'namkeen', 'biscuits', 'popcorn', 'makhana', 'kurkure', 'bhujia', 'cookies'],
+  'cold drinks & juices': ['coca cola', 'sprite', 'orange juice', 'coconut water', 'soda', 'lassi', 'mango drink', 'energy drink'],
+  'tea, coffee & health': ['tata tea', 'coffee', 'green tea', 'bournvita', 'protein', 'horlicks', 'nescafe', 'red label'],
+  'bakery & sweet tooth': ['chocolate', 'cake', 'cookies', 'ice cream', 'rusk', 'gulab jamun', 'brownie', 'dairy milk'],
+  'sauces & spreads': ['ketchup', 'mayonnaise', 'soy sauce', 'pickle', 'cheese spread', 'nutella', 'schezwan', 'hummus'],
+  'cleaning & household': ['detergent', 'dishwash', 'floor cleaner', 'garbage bag', 'tissue', 'toilet cleaner', 'foil', 'antiseptic'],
+  'personal care & bath': ['bath soap', 'shampoo', 'toothpaste', 'face wash', 'handwash', 'body lotion', 'deodorant', 'hair oil'],
+  'baby care': ['diapers', 'baby wipes', 'baby soap', 'baby lotion', 'baby wash', 'cerelac', 'baby oil', 'baby powder'],
+  'frozen & non-veg': ['frozen peas', 'chicken', 'fish', 'nuggets', 'sweet corn', 'french fries', 'momos', 'parotta'],
 };
 
 function cacheLiveOffer(userId: string, offer: ProductOffer): void {
@@ -2587,8 +2587,8 @@ export async function searchLiveZeptoCatalog(
           collectedGroups.unshift(...session.pastOrderGroups);
         }
       } else {
-        const queries = (ZEPTO_CATEGORY_QUERIES[categoryKey] ?? [categoryRaw]).slice(0, 6);
-        const batch = await fetchCategoryBatch(session, queries, categoryRaw, page, 20, fetchedAt);
+        const queries = (ZEPTO_CATEGORY_QUERIES[categoryKey] ?? [categoryRaw]).slice(0, 8);
+        const batch = await fetchCategoryBatch(session, queries, categoryRaw, page, 10, fetchedAt);
         collectedGroups.push(...batch.items);
         totalRawCount += batch.rawCount;
         if (batch.failed) partialFailures += 1;
