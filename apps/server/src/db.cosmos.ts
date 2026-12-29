@@ -121,8 +121,11 @@ export class CosmosDbStore implements DbStore {
   private publicPrices!: Container;
   private initialized = false;
 
+  private readonly usesMasterKey: boolean;
+
   constructor(options: { endpoint: string; key?: string; databaseName: string }) {
     this.databaseName = options.databaseName;
+    this.usesMasterKey = Boolean(options.key);
     this.client = options.key
       ? new CosmosClient({ endpoint: options.endpoint, key: options.key })
       : new CosmosClient({ endpoint: options.endpoint, aadCredentials: new DefaultAzureCredential() });
@@ -130,43 +133,50 @@ export class CosmosDbStore implements DbStore {
 
   async init(): Promise<void> {
     if (this.initialized) return;
-    const { database } = await this.client.databases.createIfNotExists({ id: this.databaseName });
-    this.database = database;
-
-    const [ud, sl, osl, pp] = await Promise.all([
-      database.containers.createIfNotExists({
-        id: 'user_data',
-        partitionKey: { paths: ['/user_id'] },
-        defaultTtl: -1,
-      }),
-      database.containers.createIfNotExists({
-        id: 'sessions_lookup',
-        partitionKey: { paths: ['/id'] },
-        defaultTtl: -1,
-      }),
-      database.containers.createIfNotExists({
-        id: 'oauth_state_lookup',
-        partitionKey: { paths: ['/id'] },
-        defaultTtl: 600,
-      }),
-      database.containers.createIfNotExists({
-        id: 'public_price_snapshots',
-        partitionKey: { paths: ['/store_pincode'] },
-        defaultTtl: PUBLIC_PRICE_TTL_SEC,
-      }),
-    ]);
-
-    this.userData = ud.container;
-    this.sessionsLookup = sl.container;
-    this.oauthStateLookup = osl.container;
-    this.publicPrices = pp.container;
+    if (this.usesMasterKey) {
+      const { database } = await this.client.databases.createIfNotExists({ id: this.databaseName });
+      this.database = database;
+      const [ud, sl, osl, pp] = await Promise.all([
+        database.containers.createIfNotExists({
+          id: 'user_data',
+          partitionKey: { paths: ['/user_id'] },
+          defaultTtl: -1,
+        }),
+        database.containers.createIfNotExists({
+          id: 'sessions_lookup',
+          partitionKey: { paths: ['/id'] },
+          defaultTtl: -1,
+        }),
+        database.containers.createIfNotExists({
+          id: 'oauth_state_lookup',
+          partitionKey: { paths: ['/id'] },
+          defaultTtl: 600,
+        }),
+        database.containers.createIfNotExists({
+          id: 'public_price_snapshots',
+          partitionKey: { paths: ['/store_pincode'] },
+          defaultTtl: PUBLIC_PRICE_TTL_SEC,
+        }),
+      ]);
+      this.userData = ud.container;
+      this.sessionsLookup = sl.container;
+      this.oauthStateLookup = osl.container;
+      this.publicPrices = pp.container;
+    } else {
+      // With Managed Identity Data Contributor RBAC (least privilege), containers are provisioned by Bicep.
+      this.database = this.client.database(this.databaseName);
+      this.userData = this.database.container('user_data');
+      this.sessionsLookup = this.database.container('sessions_lookup');
+      this.oauthStateLookup = this.database.container('oauth_state_lookup');
+      this.publicPrices = this.database.container('public_price_snapshots');
+    }
     this.initialized = true;
   }
 
   async ping(): Promise<boolean> {
     try {
       await this.init();
-      await this.database.read();
+      await this.userData.items.query('SELECT TOP 1 c.id FROM c').fetchAll();
       return true;
     } catch {
       return false;
