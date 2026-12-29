@@ -806,15 +806,15 @@ export function App() {
               </div>
             </div>
 
-            {/* Guest mode banner: Sign in to see the current price */}
+            {/* Guest mode banner */}
             {!isZeptoConnected && (
               <div className="mx-3 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#D8C5EC] bg-white px-3.5 py-2.5 shadow-sm sm:mx-4">
                 <div className="min-w-0">
                   <p className="text-xs font-extrabold text-[#3C006B]">
-                    Sign in to see the current price
+                    Sign in with Zepto for live prices &amp; stock
                   </p>
                   <p className="text-[11px] text-[#5B5266]">
-                    You can browse near-real pincode items now and sign in anytime or at checkout.
+                    Browse popular items now — sign in anytime or at checkout for real-time store availability.
                   </p>
                 </div>
                 <button
@@ -822,7 +822,7 @@ export function App() {
                   onClick={() => openLoginScreen()}
                   className="shrink-0 rounded-lg bg-[#EF1362] px-3.5 py-2 text-xs font-extrabold text-white shadow-sm transition hover:brightness-95 active:scale-95"
                 >
-                  Sign in for Live Prices
+                  Sign in
                 </button>
               </div>
             )}
