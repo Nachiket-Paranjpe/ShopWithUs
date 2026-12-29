@@ -1,5 +1,5 @@
 import { ProviderId } from '@quicksync/shared';
-import { getProviderConnection, insertAuditLog } from './db.js';
+import { dbStore } from './db.js';
 
 export type PolicyScope = 'read' | 'cart_write' | 'order_place';
 
@@ -19,27 +19,22 @@ export interface PolicyCheckOptions {
 
 /**
  * Muse-inspired Sentinel Policy Gate.
- * Every read and cart_write operation passes through here and is audited to SQLite.
- *
- * Security invariants:
- * 1. `cart_write` mutations ALWAYS require explicit `userApproved === true` on execution.
- * 2. If a provider's permission is set to `deny`, the action is blocked with 403 even if approved.
- * 3. Every decision (`allowed`, `prompted`, `denied`) is durably logged in `audit_logs`.
+ * Every read, cart_write, and order_place operation passes through here and is audited per userId.
  */
-export function checkPolicy(
+export async function checkPolicy(
+  userId: string,
   provider: ProviderId,
   scope: PolicyScope,
   options: PolicyCheckOptions = {},
-): PolicyCheckResult {
-  const connection = getProviderConnection(provider);
+): Promise<PolicyCheckResult> {
+  const connection = await dbStore.getProviderConnection(userId, provider);
   const permissionLevel = scope === 'read' ? connection.readPermission : connection.cartWritePermission;
   const action = options.action ?? `${provider}.${scope}`;
   const userApproved = Boolean(options.userApproved);
 
-  // Hard deny check for both scopes.
   if (permissionLevel === 'deny') {
     const reason = `Sentinel blocked ${scope} on ${connection.meta.name} (permission is set to "deny").`;
-    insertAuditLog({
+    await dbStore.insertAuditLog(userId, {
       provider,
       action,
       policyDecision: 'denied',
@@ -55,10 +50,9 @@ export function checkPolicy(
     };
   }
 
-  // Order placements ALWAYS enforce explicit human-in-the-loop approval.
   if (scope === 'order_place' && !userApproved) {
     const reason = `Explicit user approval required before placing a real order on ${connection.meta.name}.`;
-    insertAuditLog({
+    await dbStore.insertAuditLog(userId, {
       provider,
       action,
       policyDecision: 'prompted',
@@ -74,10 +68,9 @@ export function checkPolicy(
     };
   }
 
-  // Cart writes ALWAYS enforce explicit human-in-the-loop approval.
   if (scope === 'cart_write' && !userApproved) {
     const reason = `Explicit user approval required before syncing cart changes to ${connection.meta.name}.`;
-    insertAuditLog({
+    await dbStore.insertAuditLog(userId, {
       provider,
       action,
       policyDecision: 'prompted',
@@ -93,10 +86,9 @@ export function checkPolicy(
     };
   }
 
-  // Read scope with "ask" also requires explicit approval flag.
   if (scope === 'read' && permissionLevel === 'ask' && !userApproved) {
     const reason = `Sentinel requires confirmation to read data from ${connection.meta.name} (permission is set to "ask").`;
-    insertAuditLog({
+    await dbStore.insertAuditLog(userId, {
       provider,
       action,
       policyDecision: 'prompted',
@@ -119,7 +111,7 @@ export function checkPolicy(
         ? `Sentinel allowed user-approved cart sync to ${connection.meta.name}.`
         : `Sentinel allowed ${scope} on ${connection.meta.name} (permission: ${permissionLevel}).`;
 
-  insertAuditLog({
+  await dbStore.insertAuditLog(userId, {
     provider,
     action,
     policyDecision: 'allowed',
@@ -136,14 +128,17 @@ export function checkPolicy(
   };
 }
 
-export function logAudit(entry: {
-  provider: ProviderId | 'system';
-  action: string;
-  policyDecision?: 'allowed' | 'prompted' | 'denied' | 'info';
-  summary: string;
-  details?: Record<string, unknown> | null;
-}): void {
-  insertAuditLog({
+export async function logAudit(
+  userId: string,
+  entry: {
+    provider: ProviderId | 'system';
+    action: string;
+    policyDecision?: 'allowed' | 'prompted' | 'denied' | 'info';
+    summary: string;
+    details?: Record<string, unknown> | null;
+  },
+): Promise<void> {
+  await dbStore.insertAuditLog(userId, {
     provider: entry.provider,
     action: entry.action,
     policyDecision: entry.policyDecision ?? 'info',

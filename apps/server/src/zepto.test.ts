@@ -6,25 +6,27 @@ process.env.QUICKSYNC_VAULT_KEY =
 
 // Mock ./db.js so importing mcpClient.ts never opens or mutates quicksync.sqlite.
 vi.mock('./db.js', () => ({
-  consumeOAuthSession: () => null,
-  getDefaultLocation: () => null,
-  getOrCreateProviderDeviceId: () => 'device-uuid-test-1234',
-  getProviderConnection: (provider: ProviderId) => ({
-    provider,
-    meta: PROVIDER_META[provider],
-    status: 'disconnected',
-    accountLabel: null,
-    readPermission: 'allow',
-    cartWritePermission: 'ask',
-    hasStoredCredentials: false,
-    expiresAt: null,
-    updatedAt: new Date(0).toISOString(),
-  }),
-  getRawEncryptedCredentials: () => null,
-  getRemoteCartSnapshot: () => null,
-  insertAuditLog: () => undefined,
-  saveOAuthSession: () => undefined,
-  storeProviderEncryptedCredentials: () => undefined,
+  dbStore: {
+    consumeOAuthSession: async () => null,
+    getDefaultLocation: async () => null,
+    getOrCreateProviderDeviceId: async () => 'device-uuid-test-1234',
+    getProviderConnection: async (_userId: string, provider: ProviderId) => ({
+      provider,
+      meta: PROVIDER_META[provider],
+      status: 'disconnected',
+      accountLabel: null,
+      readPermission: 'allow',
+      cartWritePermission: 'ask',
+      hasStoredCredentials: false,
+      expiresAt: null,
+      updatedAt: new Date(0).toISOString(),
+    }),
+    getRawEncryptedCredentials: async () => null,
+    getRemoteCartSnapshot: async () => null,
+    insertAuditLog: async () => undefined,
+    saveOAuthSession: async () => undefined,
+    storeProviderEncryptedCredentials: async () => undefined,
+  },
 }));
 
 const {

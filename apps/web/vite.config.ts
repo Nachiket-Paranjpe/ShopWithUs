@@ -35,6 +35,17 @@ export default defineConfig({
       },
     }),
   ],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'react-vendor': ['react', 'react-dom', '@tanstack/react-query'],
+          'maps-vendor': ['leaflet', 'mappls-web-maps'],
+          'ui-icons': ['lucide-react'],
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     proxy: {

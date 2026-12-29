@@ -10,6 +10,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@azure/cosmos": "^4.3.0",
+    "@azure/identity": "^4.8.0",
     "@hono/node-server": "^1.14.0",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "@quicksync/shared": "*",

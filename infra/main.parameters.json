@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "environmentName": {
+      "value": "${AZURE_ENV_NAME}"
+    },
+    "location": {
+      "value": "${AZURE_LOCATION=centralindia}"
+    },
+    "containerImage": {
+      "value": "${CONTAINER_IMAGE=mcr.microsoft.com/azuredocs/containerapps-helloworld:latest}"
+    },
+    "vaultKey": {
+      "value": "${QUICKSYNC_VAULT_KEY}"
+    },
+    "vaultKeyId": {
+      "value": "${QUICKSYNC_VAULT_KEY_ID=k1}"
+    },
+    "zeptoClientId": {
+      "value": "${ZEPTO_CLIENT_ID=}"
+    },
+    "zeptoRedirectUri": {
+      "value": "${ZEPTO_REDIRECT_URI=}"
+    },
+    "olaMapsApiKey": {
+      "value": "${OLA_MAPS_API_KEY=}"
+    }
+  }
+}

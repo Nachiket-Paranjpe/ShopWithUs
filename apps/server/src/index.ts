@@ -20,57 +20,27 @@ import {
   UpdatePermissionsInputSchema,
   ZeptoCheckoutConfirmInputSchema,
 } from '@quicksync/shared';
-import { Hono } from 'hono';
+import { Context, Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
-import { config } from './config.js';
 import {
-  clearAllLocations,
-  clearDraftCart,
-  clearRemoteCartSnapshot,
-  closeDatabase,
-  createLocation,
-  deleteLocation,
-  getDatabasePath,
-  getProviderConnection,
-  getRemoteCartSnapshot,
-  getSyncJob,
-  listAuditLogs,
-  listDraftCartItems,
-  listLocations,
-  listProviderConnections,
-  pingDatabase,
-  revokeProviderCredentials,
-  setDefaultLocation,
-  storeProviderEncryptedCredentials,
-  updateLocation,
-  updateProviderPermissions,
-  upsertDraftCartItem,
-  wipeAllUserData,
-} from './db.js';
-
-const PROVIDER_ORDER: ProviderId[] = ['zepto', 'blinkit'];
-
-type CatalogSort = 'relevance' | 'lowest_price' | 'unit_price' | 'fastest_eta' | 'discount';
+  type AuthEnv,
+  clearSessionCookie,
+  createAuthSessionMiddleware,
+  rotateSessionCookie,
+} from './authSession.js';
+import { config } from './config.js';
+import { dbStore, getDatabasePath } from './db.js';
+import { buildGuestCatalog, findGuestCatalogOffer } from './guestCatalog.js';
 import { forwardGeocode, getActiveGeocoderProvider, reverseGeocode } from './geocoder.js';
 import {
-  checkZeptoPaymentStatus,
-  clearLiveCatalogCache,
   closeAllMcpSessions,
-  closeMcpSession,
-  createOAuthStartSession,
   getCachedLiveOffer,
-  getConnectionTokenMeta,
   getMcpReadiness,
-  getZeptoPaymentMethods,
-  handleOAuthCallback,
   normalizeIndianMobile,
-  placeZeptoOrder,
   ReauthRequiredError,
-  revokeProviderTokenRemote,
-  searchLiveZeptoCatalog,
-  syncZeptoLocationPreference,
+  sanitizeReturnToPath,
 } from './mcpClient.js';
 import {
   armOAuthLoopbackListener,
@@ -83,11 +53,16 @@ import {
   createSecurityHeaders,
 } from './middleware.js';
 import { checkPolicy, logAudit } from './policy.js';
+import { getStoreAdapter } from './providers/registry.js';
 import { startCartSyncJob, subscribeJob } from './syncEngine.js';
 import { encryptSecret, isVaultUsingEnvKey, maskSecret } from './vault.js';
 
+const PROVIDER_ORDER: ProviderId[] = ['zepto', 'blinkit'];
+
+type CatalogSort = 'relevance' | 'lowest_price' | 'unit_price' | 'fastest_eta' | 'discount';
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const app = new Hono();
+export const app = new Hono<AuthEnv>();
 
 const PrivacyDeleteSchema = z.object({
   confirm: z.literal(true, {
@@ -115,6 +90,12 @@ app.use(
 );
 app.use(
   '/api/*',
+  createAuthSessionMiddleware(dbStore, {
+    isProduction: config.isProduction,
+  }),
+);
+app.use(
+  '/api/*',
   createRateLimiter({
     maxRequests: config.rateLimitMax,
     windowMs: config.rateLimitWindowMs,
@@ -133,30 +114,32 @@ app.notFound((c) => {
   return c.text('Not found', 404);
 });
 
-function buildCartResponse() {
-  const allItems = listDraftCartItems();
-  const connections = listProviderConnections();
+async function buildCartResponse(userId: string) {
+  const allItems = await dbStore.listDraftCartItems(userId);
+  const connections = await dbStore.listProviderConnections(userId);
   const connByProvider = new Map(connections.map((conn) => [conn.provider, conn]));
 
-  const groups: ProviderCartGroup[] = PROVIDER_ORDER.map((provider) => {
-    const items = allItems.filter((item) => item.provider === provider);
-    const bill = computeBill(
-      provider,
-      items.map((item) => ({ qty: item.qty, sellingPrice: item.snapshotPrice, mrp: item.mrp })),
-    );
-    const remoteCartSnapshot = getRemoteCartSnapshot(provider);
-    const conn = connByProvider.get(provider)!;
+  const groups: ProviderCartGroup[] = await Promise.all(
+    PROVIDER_ORDER.map(async (provider) => {
+      const items = allItems.filter((item) => item.provider === provider);
+      const bill = computeBill(
+        provider,
+        items.map((item) => ({ qty: item.qty, sellingPrice: item.snapshotPrice, mrp: item.mrp })),
+      );
+      const remoteCartSnapshot = await dbStore.getRemoteCartSnapshot(userId, provider);
+      const conn = connByProvider.get(provider)!;
 
-    return {
-      provider,
-      meta: PROVIDER_META[provider],
-      items,
-      bill,
-      connectionStatus: conn.status,
-      lastSyncedAt: remoteCartSnapshot?.verifiedAt ?? null,
-      remoteCartSnapshot,
-    };
-  });
+      return {
+        provider,
+        meta: PROVIDER_META[provider],
+        items,
+        bill,
+        connectionStatus: conn.status,
+        lastSyncedAt: remoteCartSnapshot?.verifiedAt ?? null,
+        remoteCartSnapshot,
+      };
+    }),
+  );
 
   const totalItems = allItems.reduce((sum, item) => sum + item.qty, 0);
   const totalDraftValue = Math.round(groups.reduce((sum, g) => sum + g.bill.grandTotal, 0) * 100) / 100;
@@ -165,7 +148,8 @@ function buildCartResponse() {
   return { groups, totalItems, totalDraftValue, totalSavings };
 }
 
-function parseProviderParam(raw: string): ProviderId | null {
+function parseProviderParam(raw: string | undefined): ProviderId | null {
+  if (!raw) return null;
   const parsed = ProviderIdSchema.safeParse(raw);
   return parsed.success ? parsed.data : null;
 }
@@ -181,18 +165,20 @@ app.get('/api/health', (c) => {
     service: 'shopwithus-server',
     mode: config.isProduction ? 'production' : 'live',
     env: config.nodeEnv,
+    dbBackend: config.cosmosEndpoint ? 'cosmos' : 'sqlite',
     vaultEnvKeyConfigured: isVaultUsingEnvKey(),
-    databasePath: getDatabasePath(),
+    databasePath: config.cosmosEndpoint ? null : getDatabasePath(),
     timestamp: new Date().toISOString(),
   });
 });
 
-app.get('/api/ready', (c) => {
-  const dbHealth = pingDatabase();
+app.get('/api/ready', async (c) => {
+  const dbOk = await dbStore.ping();
   const vaultEnvKeyConfigured = isVaultUsingEnvKey();
-  const mcp = getMcpReadiness();
+  const userId = c.get('userId');
+  const mcp = await getMcpReadiness(userId);
   const vaultReady = config.isProduction ? vaultEnvKeyConfigured : true;
-  const ready = dbHealth.ok && vaultReady;
+  const ready = dbOk && vaultReady;
 
   return c.json(
     {
@@ -200,7 +186,10 @@ app.get('/api/ready', (c) => {
       service: 'shopwithus-server',
       env: config.nodeEnv,
       checks: {
-        sqlite: dbHealth,
+        database: {
+          ok: dbOk,
+          backend: config.cosmosEndpoint ? 'cosmos' : 'sqlite',
+        },
         vault: {
           ok: vaultReady,
           envKeyConfigured: vaultEnvKeyConfigured,
@@ -216,8 +205,9 @@ app.get('/api/ready', (c) => {
 
 // ---- Locations ----
 
-app.get('/api/locations', (c) => {
-  return c.json({ locations: listLocations() });
+app.get('/api/locations', async (c) => {
+  const userId = c.get('userId');
+  return c.json({ locations: await dbStore.listLocations(userId) });
 });
 
 app.get('/api/locations/map-config', (c) => {
@@ -376,6 +366,7 @@ app.get('/api/locations/reverse', async (c) => {
 });
 
 app.post('/api/locations', async (c) => {
+  const userId = c.get('userId');
   let body: unknown;
   try {
     body = await c.req.json();
@@ -386,9 +377,10 @@ app.post('/api/locations', async (c) => {
   if (!parsed.success) {
     return c.json({ error: 'Validation failed', issues: parsed.error.flatten() }, 400);
   }
-  const location = createLocation(parsed.data);
-  const zeptoSync = location.isDefault ? await syncZeptoLocationPreference() : null;
-  logAudit({
+  const location = await dbStore.createLocation(userId, parsed.data);
+  const zeptoAdapter = getStoreAdapter('zepto');
+  const zeptoSync = location.isDefault && zeptoAdapter ? await zeptoAdapter.syncLocationPreference(userId) : null;
+  await logAudit(userId, {
     provider: 'system',
     action: 'location.created',
     policyDecision: 'info',
@@ -405,6 +397,7 @@ app.post('/api/locations', async (c) => {
 });
 
 app.patch('/api/locations/:id', async (c) => {
+  const userId = c.get('userId');
   const id = c.req.param('id');
   let body: unknown;
   try {
@@ -416,13 +409,14 @@ app.patch('/api/locations/:id', async (c) => {
   if (!parsed.success) {
     return c.json({ error: 'Validation failed', issues: parsed.error.flatten() }, 400);
   }
-  const location = updateLocation(id, parsed.data);
+  const location = await dbStore.updateLocation(userId, id, parsed.data);
   if (!location) {
     return c.json({ error: 'Location not found' }, 404);
   }
-  clearLiveCatalogCache('zepto');
-  const zeptoSync = location.isDefault ? await syncZeptoLocationPreference() : null;
-  logAudit({
+  const zeptoAdapter = getStoreAdapter('zepto');
+  zeptoAdapter?.clearCatalogCache(userId);
+  const zeptoSync = location.isDefault && zeptoAdapter ? await zeptoAdapter.syncLocationPreference(userId) : null;
+  await logAudit(userId, {
     provider: 'system',
     action: 'location.updated',
     policyDecision: 'info',
@@ -439,13 +433,15 @@ app.patch('/api/locations/:id', async (c) => {
 });
 
 app.patch('/api/locations/:id/default', async (c) => {
+  const userId = c.get('userId');
   const id = c.req.param('id');
-  const location = setDefaultLocation(id);
+  const location = await dbStore.setDefaultLocation(userId, id);
   if (!location) {
     return c.json({ error: 'Location not found' }, 404);
   }
-  const zeptoSync = await syncZeptoLocationPreference();
-  logAudit({
+  const zeptoAdapter = getStoreAdapter('zepto');
+  const zeptoSync = zeptoAdapter ? await zeptoAdapter.syncLocationPreference(userId) : null;
+  await logAudit(userId, {
     provider: 'system',
     action: 'location.default_changed',
     policyDecision: 'info',
@@ -454,40 +450,44 @@ app.patch('/api/locations/:id/default', async (c) => {
       id: location.id,
       area: location.area,
       pincode: location.pincode,
-      zeptoSyncStatus: zeptoSync.status,
+      zeptoSyncStatus: zeptoSync?.status ?? null,
     },
   });
   return c.json({ location, zeptoSync });
 });
 
 app.delete('/api/locations/:id', async (c) => {
+  const userId = c.get('userId');
   const id = c.req.param('id');
-  const deleted = deleteLocation(id);
+  const deleted = await dbStore.deleteLocation(userId, id);
   if (!deleted) {
     return c.json({ error: 'Location not found' }, 404);
   }
-  clearLiveCatalogCache('zepto');
-  const zeptoSync = await syncZeptoLocationPreference();
-  logAudit({
+  const zeptoAdapter = getStoreAdapter('zepto');
+  zeptoAdapter?.clearCatalogCache(userId);
+  const zeptoSync = zeptoAdapter ? await zeptoAdapter.syncLocationPreference(userId) : null;
+  await logAudit(userId, {
     provider: 'system',
     action: 'location.deleted',
     policyDecision: 'info',
     summary: `Deleted saved delivery location (${id})`,
-    details: { id, zeptoSyncStatus: zeptoSync.status },
+    details: { id, zeptoSyncStatus: zeptoSync?.status ?? null },
   });
   return c.json({ deleted: true, zeptoSync });
 });
 
 app.delete('/api/locations', async (c) => {
-  const removed = clearAllLocations();
-  clearLiveCatalogCache('zepto');
-  const zeptoSync = await syncZeptoLocationPreference();
-  logAudit({
+  const userId = c.get('userId');
+  const removed = await dbStore.clearAllLocations(userId);
+  const zeptoAdapter = getStoreAdapter('zepto');
+  zeptoAdapter?.clearCatalogCache(userId);
+  const zeptoSync = zeptoAdapter ? await zeptoAdapter.syncLocationPreference(userId) : null;
+  await logAudit(userId, {
     provider: 'system',
     action: 'location.cleared_all',
     policyDecision: 'info',
     summary: `Cleared ${removed} saved delivery location${removed === 1 ? '' : 's'}.`,
-    details: { removed, zeptoSyncStatus: zeptoSync.status },
+    details: { removed, zeptoSyncStatus: zeptoSync?.status ?? null },
   });
   return c.json({ cleared: removed, zeptoSync });
 });
@@ -495,6 +495,7 @@ app.delete('/api/locations', async (c) => {
 // ---- Catalog ----
 
 app.get('/api/catalog', async (c) => {
+  const userId = c.get('userId');
   const q = c.req.query('q') ?? '';
   const category = c.req.query('category') ?? '';
   const providerRaw = c.req.query('provider');
@@ -511,7 +512,7 @@ app.get('/api/catalog', async (c) => {
     if (!valid) {
       return c.json({ error: 'Invalid provider parameter' }, 400);
     }
-    const policy = checkPolicy(valid, 'read', {
+    const policy = await checkPolicy(userId, valid, 'read', {
       action: `${valid}.catalog.read`,
       details: { q, category, sort },
     });
@@ -521,15 +522,14 @@ app.get('/api/catalog', async (c) => {
     provider = valid;
     allowedProviders = [valid];
   } else {
-    // Exclude any provider whose readPermission is explicitly denied/unapproved.
     for (const id of PROVIDER_ORDER) {
-      const conn = getProviderConnection(id);
+      const conn = await dbStore.getProviderConnection(userId, id);
       if (conn.readPermission === 'allow') {
         allowedProviders.push(id);
       }
     }
     if (allowedProviders.length === 0) {
-      logAudit({
+      await logAudit(userId, {
         provider: 'system',
         action: 'catalog.read.blocked',
         policyDecision: 'denied',
@@ -542,17 +542,18 @@ app.get('/api/catalog', async (c) => {
     }
   }
 
-  // Query live Zepto MCP catalog when Zepto is connected & allowed.
-  const zeptoConn = getProviderConnection('zepto');
-  const wantsZeptoLive =
-    zeptoConn.status === 'connected' &&
-    zeptoConn.hasStoredCredentials &&
-    allowedProviders.includes('zepto') &&
-    (!provider || provider === 'zepto');
+  const activeProvider: ProviderId = provider && provider !== 'blinkit' ? provider : 'zepto';
+  const conn = await dbStore.getProviderConnection(userId, activeProvider);
+  const adapter = getStoreAdapter(activeProvider);
+  const wantsLive =
+    Boolean(adapter) &&
+    conn.status === 'connected' &&
+    conn.hasStoredCredentials &&
+    allowedProviders.includes(activeProvider);
 
-  if (wantsZeptoLive) {
+  if (wantsLive && adapter) {
     try {
-      const live = await searchLiveZeptoCatalog({ q, category, page });
+      const live = await adapter.searchCatalog(userId, { q, category, page });
       const sorted = [...live.groups];
       switch (sort) {
         case 'lowest_price':
@@ -577,6 +578,7 @@ app.get('/api/catalog', async (c) => {
         providers: PROVIDER_ORDER.map((id) => PROVIDER_META[id]),
         meta: {
           zeptoLive: true,
+          priceSource: 'live',
           zeptoError: null,
           page: live.page,
           hasMore: live.hasMore,
@@ -595,51 +597,93 @@ app.get('/api/catalog', async (c) => {
         return c.json({ error: err.message, code: err.code }, 401);
       }
       const zeptoError =
-        err instanceof Error ? err.message : 'Unable to reach live Zepto MCP catalog.';
-      logAudit({
-        provider: 'zepto',
-        action: 'zepto.catalog.live_failed',
+        err instanceof Error ? err.message : 'Unable to reach live store MCP catalog.';
+      await logAudit(userId, {
+        provider: activeProvider,
+        action: `${activeProvider}.catalog.live_failed`,
         policyDecision: 'info',
-        summary: `Live Zepto MCP search failed: ${zeptoError}`,
+        summary: `Live ${PROVIDER_META[activeProvider].name} MCP search failed: ${zeptoError}`,
       });
+      // Degrade gracefully to near-real / reference guest catalog on upstream error.
+      const defaultLoc = await dbStore.getDefaultLocation(userId);
+      const snapshots = defaultLoc?.pincode
+        ? await dbStore.listPublicPriceSnapshots(activeProvider, defaultLoc.pincode)
+        : [];
+      const fallback = buildGuestCatalog({ provider: activeProvider, snapshots, q, category });
       return c.json({
-        groups: [],
-        categories: [...CATALOG_CATEGORIES],
+        groups: fallback.groups,
+        categories: fallback.categories,
+        total: fallback.groups.length,
         providers: PROVIDER_ORDER.map((id) => PROVIDER_META[id]),
         meta: {
           zeptoLive: false,
+          priceSource: fallback.priceSource,
           zeptoError,
-          page,
+          page: 0,
           hasMore: false,
-          categoryCounts: {},
-          partialFailures: 0,
-          zeptoAddressLabel: null,
-          zeptoPostalCode: null,
+          categoryCounts: fallback.categoryCounts,
+          partialFailures: 1,
+          zeptoAddressLabel: defaultLoc?.label ?? null,
+          zeptoPostalCode: defaultLoc?.pincode ?? null,
         },
       });
     }
   }
 
+  // Guest mode: serve near-real pincode snapshots (or reference catalog) with "Sign in to see the current price" cue.
+  const defaultLoc = await dbStore.getDefaultLocation(userId);
+  const snapshots = defaultLoc?.pincode
+    ? await dbStore.listPublicPriceSnapshots(activeProvider, defaultLoc.pincode)
+    : [];
+  const guest = buildGuestCatalog({ provider: activeProvider, snapshots, q, category });
+  const sortedGuest = [...guest.groups];
+  switch (sort) {
+    case 'lowest_price':
+      sortedGuest.sort((a, b) => a.bestOffer.sellingPrice - b.bestOffer.sellingPrice);
+      break;
+    case 'unit_price':
+      sortedGuest.sort((a, b) => a.unitPriceBest.price - b.unitPriceBest.price);
+      break;
+    case 'fastest_eta':
+      sortedGuest.sort((a, b) => a.bestOffer.etaMinutes - b.bestOffer.etaMinutes);
+      break;
+    case 'discount':
+      sortedGuest.sort((a, b) => b.bestOffer.discountPct - a.bestOffer.discountPct);
+      break;
+    default:
+      break;
+  }
+
   return c.json({
-    groups: [],
-    categories: [...CATALOG_CATEGORIES],
+    groups: sortedGuest,
+    categories: guest.categories,
+    total: sortedGuest.length,
     providers: PROVIDER_ORDER.map((id) => PROVIDER_META[id]),
     meta: {
       zeptoLive: false,
-      zeptoError:
-        zeptoConn.status !== 'connected'
-          ? 'Zepto account is not connected. Connect via OAuth to load live products.'
-          : null,
-      zeptoAddressLabel: null,
-      zeptoPostalCode: null,
+      priceSource: guest.priceSource,
+      zeptoError: null,
+      page: 0,
+      hasMore: false,
+      categoryCounts: guest.categoryCounts,
+      zeptoAddressLabel: defaultLoc?.label ?? null,
+      zeptoPostalCode: defaultLoc?.pincode ?? null,
     },
   });
 });
 
-app.get('/api/catalog/:groupId', (c) => {
+app.get('/api/catalog/:groupId', async (c) => {
+  const userId = c.get('userId');
   const groupId = c.req.param('groupId');
   const skuId = groupId.startsWith('zepto-') ? groupId.slice('zepto-'.length) : groupId;
-  const offer = getCachedLiveOffer('zepto', skuId);
+  let offer = getCachedLiveOffer(userId, 'zepto', skuId);
+  if (!offer) {
+    const defaultLoc = await dbStore.getDefaultLocation(userId);
+    const snapshots = defaultLoc?.pincode
+      ? await dbStore.listPublicPriceSnapshots('zepto', defaultLoc.pincode)
+      : [];
+    offer = findGuestCatalogOffer('zepto', snapshots, skuId);
+  }
   if (!offer) {
     return c.json({ error: 'Product group not found' }, 404);
   }
@@ -658,11 +702,13 @@ app.get('/api/catalog/:groupId', (c) => {
 
 // ---- Draft Cart ----
 
-app.get('/api/cart', (c) => {
-  return c.json(buildCartResponse());
+app.get('/api/cart', async (c) => {
+  const userId = c.get('userId');
+  return c.json(await buildCartResponse(userId));
 });
 
 app.put('/api/cart/items', async (c) => {
+  const userId = c.get('userId');
   let body: unknown;
   try {
     body = await c.req.json();
@@ -676,17 +722,22 @@ app.put('/api/cart/items', async (c) => {
   }
 
   const { provider, externalSkuId, qty: requestedQty } = parsed.data;
-  const existingDraft = listDraftCartItems(provider).find(
+  const existingDraft = (await dbStore.listDraftCartItems(userId, provider)).find(
     (entry) => entry.externalSkuId === externalSkuId,
   );
-  const liveOffer = getCachedLiveOffer(provider, externalSkuId);
-  const resolvedOffer = liveOffer;
-
-  if (!resolvedOffer && !existingDraft) {
-    return c.json({ error: `SKU "${externalSkuId}" not found in live ${provider} catalog` }, 404);
+  let resolvedOffer = getCachedLiveOffer(userId, provider, externalSkuId);
+  if (!resolvedOffer) {
+    const defaultLoc = await dbStore.getDefaultLocation(userId);
+    const snapshots = defaultLoc?.pincode
+      ? await dbStore.listPublicPriceSnapshots(provider, defaultLoc.pincode)
+      : [];
+    resolvedOffer = findGuestCatalogOffer(provider, snapshots, externalSkuId);
   }
 
-  // Allow removing legacy draft items cleanly even if not present in the live catalog cache.
+  if (!resolvedOffer && !existingDraft) {
+    return c.json({ error: `SKU "${externalSkuId}" not found in ${provider} catalog` }, 404);
+  }
+
   const base = resolvedOffer
     ? {
         provider: resolvedOffer.provider,
@@ -736,7 +787,7 @@ app.put('/api/cart/items', async (c) => {
 
   const previousQty = existingDraft?.qty ?? 0;
 
-  const item = upsertDraftCartItem({
+  const item = await dbStore.upsertDraftCartItem(userId, {
     provider: base.provider,
     externalSkuId: base.externalSkuId,
     canonicalGroupId: base.canonicalGroupId,
@@ -763,7 +814,7 @@ app.put('/api/cart/items', async (c) => {
         : previousQty === 0
           ? `Added ${clampResult.qty}x "${base.name}" to ${PROVIDER_META[provider].name} draft cart`
           : `Updated "${base.name}" qty ${previousQty} → ${clampResult.qty} in ${PROVIDER_META[provider].name} draft cart`;
-    logAudit({
+    await logAudit(userId, {
       provider,
       action: `${provider}.draft_cart.updated`,
       policyDecision: 'info',
@@ -778,7 +829,7 @@ app.put('/api/cart/items', async (c) => {
     });
   }
 
-  const cart = buildCartResponse();
+  const cart = await buildCartResponse(userId);
   const group = cart.groups.find((g) => g.provider === provider)!;
 
   return c.json({
@@ -789,37 +840,40 @@ app.put('/api/cart/items', async (c) => {
   });
 });
 
-app.delete('/api/cart/:provider', (c) => {
+app.delete('/api/cart/:provider', async (c) => {
+  const userId = c.get('userId');
   const provider = parseProviderParam(c.req.param('provider'));
   if (!provider) {
     return c.json({ error: 'Invalid provider' }, 400);
   }
-  const removed = clearDraftCart(provider);
-  logAudit({
+  const removed = await dbStore.clearDraftCart(userId, provider);
+  await logAudit(userId, {
     provider,
     action: `${provider}.draft_cart.cleared`,
     policyDecision: 'info',
     summary: `Cleared ${removed} draft cart item${removed === 1 ? '' : 's'} for ${PROVIDER_META[provider].name}.`,
   });
-  return c.json({ cleared: removed, cart: buildCartResponse() });
+  return c.json({ cleared: removed, cart: await buildCartResponse(userId) });
 });
 
 // ---- Remote Cart & Sync Engine (with SSE) ----
 
-app.get('/api/cart/remote/:provider', (c) => {
+app.get('/api/cart/remote/:provider', async (c) => {
+  const userId = c.get('userId');
   const provider = parseProviderParam(c.req.param('provider'));
   if (!provider) {
     return c.json({ error: 'Invalid provider' }, 400);
   }
-  const policy = checkPolicy(provider, 'read', { action: `${provider}.remote_cart.read` });
+  const policy = await checkPolicy(userId, provider, 'read', { action: `${provider}.remote_cart.read` });
   if (!policy.allowed) {
     return c.json({ error: policy.reason, decision: policy.decision }, policy.statusCode);
   }
-  const remoteCart = getRemoteCartSnapshot(provider);
+  const remoteCart = await dbStore.getRemoteCartSnapshot(userId, provider);
   return c.json({ provider, remoteCart });
 });
 
 app.post('/api/cart/sync/:provider', async (c) => {
+  const userId = c.get('userId');
   const provider = parseProviderParam(c.req.param('provider'));
   if (!provider) {
     return c.json({ error: 'Invalid provider' }, 400);
@@ -837,7 +891,7 @@ app.post('/api/cart/sync/:provider', async (c) => {
     return c.json({ error: 'Validation failed', issues: parsed.error.flatten() }, 400);
   }
 
-  const policy = checkPolicy(provider, 'cart_write', {
+  const policy = await checkPolicy(userId, provider, 'cart_write', {
     action: `${provider}.cart_sync.requested`,
     userApproved: parsed.data.userApproved,
     details: {
@@ -853,22 +907,24 @@ app.post('/api/cart/sync/:provider', async (c) => {
     );
   }
 
-  const job = startCartSyncJob(provider, true, parsed.data.note);
+  const job = await startCartSyncJob(userId, provider, true, parsed.data.note);
   return c.json({ jobId: job.id, job }, 202);
 });
 
-app.get('/api/cart/sync/:jobId', (c) => {
+app.get('/api/cart/sync/:jobId', async (c) => {
+  const userId = c.get('userId');
   const jobId = c.req.param('jobId');
-  const job = getSyncJob(jobId);
+  const job = await dbStore.getSyncJob(userId, jobId);
   if (!job) {
     return c.json({ error: 'Sync job not found' }, 404);
   }
   return c.json({ job });
 });
 
-app.get('/api/cart/sync/:jobId/stream', (c) => {
+app.get('/api/cart/sync/:jobId/stream', async (c) => {
+  const userId = c.get('userId');
   const jobId = c.req.param('jobId');
-  const existing = getSyncJob(jobId);
+  const existing = await dbStore.getSyncJob(userId, jobId);
   if (!existing) {
     return c.json({ error: 'Sync job not found' }, 404);
   }
@@ -900,7 +956,7 @@ app.get('/api/cart/sync/:jobId/stream', (c) => {
         });
     };
 
-    const unsubscribe = subscribeJob(jobId, (evt) => {
+    const unsubscribe = await subscribeJob(userId, jobId, (evt) => {
       if (evt.type === 'step') {
         enqueue('step', evt.data, false);
       } else {
@@ -922,11 +978,32 @@ app.get('/api/cart/sync/:jobId/stream', (c) => {
 
 // ---- Connections, Permissions & Encrypted Vault ----
 
-app.get('/api/connections', (c) => {
-  const connections = listProviderConnections().map((conn) => ({
-    ...conn,
-    ...getConnectionTokenMeta(conn.provider),
-  }));
+function buildRedirectWithParams(
+  baseUrl: string,
+  returnTo: string | null | undefined,
+  extra: Record<string, string>,
+): string {
+  const safePath = sanitizeReturnToPath(returnTo);
+  const url = new URL(safePath, baseUrl);
+  for (const [k, v] of Object.entries(extra)) {
+    url.searchParams.set(k, v);
+  }
+  return url.toString();
+}
+
+app.get('/api/connections', async (c) => {
+  const userId = c.get('userId');
+  const rawConnections = await dbStore.listProviderConnections(userId);
+  const connections = await Promise.all(
+    rawConnections.map(async (conn) => {
+      const adapter = getStoreAdapter(conn.provider);
+      const tokenMeta = adapter ? await adapter.getTokenMeta(userId) : { hasRefreshToken: false };
+      return {
+        ...conn,
+        ...tokenMeta,
+      };
+    }),
+  );
   return c.json({
     connections,
     vaultEnvKeyConfigured: isVaultUsingEnvKey(),
@@ -934,6 +1011,7 @@ app.get('/api/connections', (c) => {
 });
 
 app.patch('/api/connections/:provider/permissions', async (c) => {
+  const userId = c.get('userId');
   const provider = parseProviderParam(c.req.param('provider'));
   if (!provider) {
     return c.json({ error: 'Invalid provider' }, 400);
@@ -951,8 +1029,8 @@ app.patch('/api/connections/:provider/permissions', async (c) => {
     return c.json({ error: 'Validation failed', issues: parsed.error.flatten() }, 400);
   }
 
-  const connection = updateProviderPermissions(provider, parsed.data);
-  logAudit({
+  const connection = await dbStore.updateProviderPermissions(userId, provider, parsed.data);
+  await logAudit(userId, {
     provider,
     action: `${provider}.permissions.updated`,
     policyDecision: 'info',
@@ -967,6 +1045,7 @@ app.patch('/api/connections/:provider/permissions', async (c) => {
 });
 
 app.post('/api/connections/:provider/api-key', async (c) => {
+  const userId = c.get('userId');
   const provider = parseProviderParam(c.req.param('provider'));
   if (!provider) {
     return c.json({ error: 'Invalid provider' }, 400);
@@ -984,19 +1063,25 @@ app.post('/api/connections/:provider/api-key', async (c) => {
     return c.json({ error: 'Validation failed', issues: parsed.error.flatten() }, 400);
   }
 
-  // Encrypt strictly server-side with AES-256-GCM; never echo the raw key back.
   const encrypted = encryptSecret(
     JSON.stringify({
       type: 'api_key',
       key: parsed.data.apiKey,
       storedAt: new Date().toISOString(),
     }),
+    `${userId}:${provider}`,
   );
   const masked = maskSecret(parsed.data.apiKey);
   const accountLabel = parsed.data.accountLabel?.trim() || `API Key (${masked})`;
-  const connection = storeProviderEncryptedCredentials(provider, encrypted, accountLabel, null);
+  const connection = await dbStore.storeProviderEncryptedCredentials(
+    userId,
+    provider,
+    encrypted,
+    accountLabel,
+    null,
+  );
 
-  logAudit({
+  await logAudit(userId, {
     provider,
     action: `${provider}.credentials.stored`,
     policyDecision: 'info',
@@ -1010,15 +1095,23 @@ app.post('/api/connections/:provider/api-key', async (c) => {
 const OAuthStartSchema = z
   .object({
     mobileNumber: z.string().max(24).optional(),
+    returnTo: z.string().max(512).optional(),
   })
   .optional();
 
-app.post('/api/connections/:provider/auth/start', async (c) => {
+async function handleOAuthStartRoute(c: Context<AuthEnv>) {
+  const userId = c.get('userId');
   const provider = parseProviderParam(c.req.param('provider'));
   if (!provider) {
     return c.json({ error: 'Invalid provider' }, 400);
   }
+  const adapter = getStoreAdapter(provider);
+  if (!adapter) {
+    return c.json({ error: `${PROVIDER_META[provider].name} does not support OAuth sign-in.` }, 400);
+  }
+
   let mobileNumber: string | undefined;
+  let returnTo: string | undefined;
   const contentType = c.req.header('content-type') ?? '';
   if (contentType.includes('application/json')) {
     let rawBody: unknown = undefined;
@@ -1044,14 +1137,19 @@ app.post('/api/connections/:provider/auth/start', async (c) => {
       }
       mobileNumber = normalized;
     }
+    if (parsed.data?.returnTo) {
+      returnTo = sanitizeReturnToPath(parsed.data.returnTo);
+    }
   }
 
-  const result = await createOAuthStartSession(provider, mobileNumber ? { mobileNumber } : undefined);
+  const result = await adapter.startOAuth(userId, { mobileNumber, returnTo });
   let callbackMode: 'auto' | 'manual' = 'manual';
   let callbackNote: string | null = null;
 
   if (result.mode === 'ready' && result.redirectUri && provider === 'zepto') {
-    const frontendBase = config.corsOrigins[0] ?? 'http://localhost:5173';
+    const frontendBase = config.isProduction
+      ? config.publicBaseOrigin
+      : (config.corsOrigins[0] ?? 'http://localhost:5173');
     const loopback = await armOAuthLoopbackListener({
       provider,
       redirectUri: result.redirectUri,
@@ -1059,7 +1157,7 @@ app.post('/api/connections/:provider/auth/start', async (c) => {
       onCallback: async ({ code, state, error, errorDescription }) => {
         if (error) {
           const msg = errorDescription ?? 'Authorization denied by provider.';
-          logAudit({
+          await logAudit(userId, {
             provider,
             action: `${provider}.oauth.callback_denied`,
             policyDecision: 'denied',
@@ -1078,7 +1176,7 @@ app.post('/api/connections/:provider/auth/start', async (c) => {
             )}`,
           };
         }
-        const cbResult = await handleOAuthCallback(provider, code, state);
+        const cbResult = await adapter.handleOAuthCallback(userId, code, state);
         if (!cbResult.ok) {
           return {
             ok: false,
@@ -1089,7 +1187,9 @@ app.post('/api/connections/:provider/auth/start', async (c) => {
         }
         return {
           ok: true,
-          redirectUrl: `${frontendBase}/?tab=shop&connected=${encodeURIComponent(provider)}`,
+          redirectUrl: buildRedirectWithParams(frontendBase, cbResult.returnTo, {
+            connected: provider,
+          }),
         };
       },
     });
@@ -1104,21 +1204,31 @@ app.post('/api/connections/:provider/auth/start', async (c) => {
         ? 400
         : 502;
   return c.json({ ...result, callbackMode, callbackNote }, statusCode);
-});
+}
 
-app.get('/api/connections/:provider/auth/callback', async (c) => {
+app.post('/api/connections/:provider/auth/start', handleOAuthStartRoute);
+app.post('/api/stores/:provider/auth/start', handleOAuthStartRoute);
+
+async function handleOAuthCallbackRoute(c: Context<AuthEnv>) {
+  const userId = c.get('userId');
   const provider = parseProviderParam(c.req.param('provider'));
   const acceptsHtml = (c.req.header('accept') ?? '').includes('text/html');
-  const frontendBase = config.corsOrigins[0] ?? 'http://localhost:5173';
+  const frontendBase = config.isProduction
+    ? config.publicBaseOrigin
+    : (config.corsOrigins[0] ?? 'http://localhost:5173');
 
   if (!provider) {
     return c.json({ error: 'Invalid provider' }, 400);
+  }
+  const adapter = getStoreAdapter(provider);
+  if (!adapter) {
+    return c.json({ error: 'Provider does not support OAuth callback.' }, 400);
   }
 
   const oauthError = c.req.query('error');
   if (oauthError) {
     const errorDescription = c.req.query('error_description') ?? 'Authorization denied by provider.';
-    logAudit({
+    await logAudit(userId, {
       provider,
       action: `${provider}.oauth.callback_denied`,
       policyDecision: 'denied',
@@ -1142,7 +1252,7 @@ app.get('/api/connections/:provider/auth/callback', async (c) => {
     return c.json({ ok: false, error: msg }, 400);
   }
 
-  const result = await handleOAuthCallback(provider, code, state);
+  const result = await adapter.handleOAuthCallback(userId, code, state);
   if (!result.ok) {
     if (acceptsHtml) {
       return c.redirect(
@@ -1152,8 +1262,13 @@ app.get('/api/connections/:provider/auth/callback', async (c) => {
     return c.json({ ok: false, error: result.error }, result.statusCode);
   }
 
+  // Rotate browser session cookie on OAuth login to prevent session fixation.
+  await rotateSessionCookie(c, dbStore, userId, config.isProduction);
+
   if (acceptsHtml) {
-    return c.redirect(`${frontendBase}/?tab=shop&connected=${encodeURIComponent(provider)}`);
+    return c.redirect(
+      buildRedirectWithParams(frontendBase, result.returnTo, { connected: provider }),
+    );
   }
 
   return c.json({
@@ -1162,20 +1277,27 @@ app.get('/api/connections/:provider/auth/callback', async (c) => {
     tokenType: result.tokenType,
     scope: result.scope,
     expiresAt: result.expiresAt,
+    returnTo: result.returnTo ?? null,
   });
-});
+}
+
+app.get('/api/connections/:provider/auth/callback', handleOAuthCallbackRoute);
+app.get('/api/stores/:provider/auth/callback', handleOAuthCallbackRoute);
 
 const ManualCallbackSchema = z.object({
   callbackUrl: z.string().min(4).max(2048),
   mobileNumber: z.string().max(24).optional(),
 });
 
-// Allows completing OAuth when a provider redirects to a whitelisted loopback URI like http://localhost/callback
-// (port 80) where no local listener is bound. Parses `code` & `state` strictly server-side.
-app.post('/api/connections/:provider/auth/manual-callback', async (c) => {
+async function handleManualCallbackRoute(c: Context<AuthEnv>) {
+  const userId = c.get('userId');
   const provider = parseProviderParam(c.req.param('provider'));
   if (!provider) {
     return c.json({ error: 'Invalid provider' }, 400);
+  }
+  const adapter = getStoreAdapter(provider);
+  if (!adapter) {
+    return c.json({ error: 'Provider does not support OAuth callback.' }, 400);
   }
 
   let body: unknown;
@@ -1232,8 +1354,8 @@ app.post('/api/connections/:provider/auth/manual-callback', async (c) => {
     mobileNumber = normalized;
   }
 
-  const result = await handleOAuthCallback(
-    provider,
+  const result = await adapter.handleOAuthCallback(
+    userId,
     code,
     state,
     mobileNumber ? { mobileNumber } : undefined,
@@ -1242,25 +1364,37 @@ app.post('/api/connections/:provider/auth/manual-callback', async (c) => {
     return c.json({ ok: false, error: result.error }, result.statusCode);
   }
 
+  await rotateSessionCookie(c, dbStore, userId, config.isProduction);
+
   return c.json({
     ok: true,
     connection: result.connection,
     tokenType: result.tokenType,
     scope: result.scope,
     expiresAt: result.expiresAt,
+    returnTo: result.returnTo ?? null,
   });
-});
+}
 
-app.delete('/api/connections/:provider', async (c) => {
+app.post('/api/connections/:provider/auth/manual-callback', handleManualCallbackRoute);
+app.post('/api/stores/:provider/auth/manual-callback', handleManualCallbackRoute);
+
+async function handleDisconnectRoute(c: Context<AuthEnv>) {
+  const userId = c.get('userId');
   const provider = parseProviderParam(c.req.param('provider'));
   if (!provider) {
     return c.json({ error: 'Invalid provider' }, 400);
   }
-  const remoteRevoke = await revokeProviderTokenRemote(provider);
-  await closeMcpSession(provider);
-  const connection = revokeProviderCredentials(provider, 'disconnected');
+  const adapter = getStoreAdapter(provider);
+  const remoteRevoke = adapter
+    ? await adapter.revokeRemote(userId)
+    : { attempted: false, revoked: false, detail: 'No remote OAuth session.' };
+  if (adapter) {
+    await adapter.closeUserSession(userId);
+  }
+  const connection = await dbStore.revokeProviderCredentials(userId, provider, 'disconnected');
 
-  logAudit({
+  await logAudit(userId, {
     provider,
     action: `${provider}.credentials.revoked`,
     policyDecision: 'info',
@@ -1269,11 +1403,15 @@ app.delete('/api/connections/:provider', async (c) => {
   });
 
   return c.json({ connection, remoteRevoke });
-});
+}
 
-// ---- Privacy Data Deletion (App-Review Compliance) ----
+app.delete('/api/connections/:provider', handleDisconnectRoute);
+app.delete('/api/stores/:provider/connection', handleDisconnectRoute);
+
+// ---- Privacy Data Deletion (User-Scoped) ----
 
 app.post('/api/privacy/delete-all', async (c) => {
+  const userId = c.get('userId');
   let body: unknown;
   try {
     body = await c.req.json();
@@ -1285,37 +1423,68 @@ app.post('/api/privacy/delete-all', async (c) => {
     return c.json({ error: 'Validation failed', issues: parsed.error.flatten() }, 400);
   }
 
-  const wiped = wipeAllUserData();
+  for (const p of PROVIDER_ORDER) {
+    const adapter = getStoreAdapter(p);
+    if (adapter) {
+      await adapter.revokeRemote(userId).catch(() => {});
+      await adapter.closeUserSession(userId).catch(() => {});
+    }
+  }
+
+  const wiped = await dbStore.wipeAllUserData(userId);
+  clearSessionCookie(c, config.isProduction);
+
   return c.json({
     ok: true,
-    message: 'All draft carts, remote snapshots, sync jobs, OAuth tokens/sessions, and audit logs have been wiped.',
+    message: 'Your locations, draft carts, remote snapshots, sync jobs, OAuth tokens, and audit logs have been wiped.',
     wiped,
     timestamp: new Date().toISOString(),
   });
 });
 
-// ---- Zepto Live MCP Checkout (Strictly HITL-Gated) ----
+// ---- Store Live MCP Checkout (Unified + Zepto Routes, HITL-Gated) ----
 
-app.get('/api/zepto/payment-methods', async (c) => {
-  const policy = checkPolicy('zepto', 'read', {
-    action: 'zepto.checkout.payment_methods',
+async function handlePaymentMethodsRoute(
+  c: Context<AuthEnv>,
+  forcedProvider?: ProviderId,
+) {
+  const userId = c.get('userId');
+  const provider = forcedProvider ?? parseProviderParam(c.req.param('provider'));
+  if (!provider) return c.json({ error: 'Invalid provider' }, 400);
+  const adapter = getStoreAdapter(provider);
+  if (!adapter) return c.json({ error: `${PROVIDER_META[provider].name} does not support live checkout.` }, 400);
+
+  const policy = await checkPolicy(userId, provider, 'read', {
+    action: `${provider}.checkout.payment_methods`,
   });
   if (!policy.allowed) {
     return c.json({ error: policy.reason, decision: policy.decision }, policy.statusCode);
   }
   try {
-    const result = await getZeptoPaymentMethods();
+    const result = await adapter.getPaymentMethods(userId);
     return c.json(result);
   } catch (err) {
     if (err instanceof ReauthRequiredError) {
       return c.json({ error: err.message, code: err.code }, 401);
     }
-    const message = err instanceof Error ? err.message : 'Unable to fetch Zepto payment methods.';
+    const message = err instanceof Error ? err.message : `Unable to fetch ${PROVIDER_META[provider].name} payment methods.`;
     return c.json({ error: message }, 502);
   }
-});
+}
 
-app.post('/api/zepto/checkout/confirm', async (c) => {
+app.get('/api/zepto/payment-methods', (c) => handlePaymentMethodsRoute(c, 'zepto'));
+app.get('/api/stores/:provider/payment-methods', (c) => handlePaymentMethodsRoute(c));
+
+async function handleCheckoutConfirmRoute(
+  c: Context<AuthEnv>,
+  forcedProvider?: ProviderId,
+) {
+  const userId = c.get('userId');
+  const provider = forcedProvider ?? parseProviderParam(c.req.param('provider'));
+  if (!provider) return c.json({ error: 'Invalid provider' }, 400);
+  const adapter = getStoreAdapter(provider);
+  if (!adapter) return c.json({ error: `${PROVIDER_META[provider].name} does not support live checkout.` }, 400);
+
   let body: unknown;
   try {
     body = await c.req.json();
@@ -1327,8 +1496,8 @@ app.post('/api/zepto/checkout/confirm', async (c) => {
     return c.json({ error: 'Validation failed', issues: parsed.error.flatten() }, 400);
   }
 
-  const policy = checkPolicy('zepto', 'order_place', {
-    action: 'zepto.checkout.order_place',
+  const policy = await checkPolicy(userId, provider, 'order_place', {
+    action: `${provider}.checkout.order_place`,
     userApproved: parsed.data.userApproved,
     details: {
       paymentMethod: parsed.data.paymentMethod,
@@ -1344,30 +1513,30 @@ app.post('/api/zepto/checkout/confirm', async (c) => {
   }
 
   try {
-    const result = await placeZeptoOrder({
+    const result = await adapter.placeOrder(userId, {
       paymentMethod: parsed.data.paymentMethod,
       userAddressId: parsed.data.userAddressId,
     });
     let cartReset = false;
     if (result.ok && result.paymentMethod === 'COD') {
-      const removedItems = clearDraftCart('zepto');
-      clearRemoteCartSnapshot('zepto');
+      const removedItems = await dbStore.clearDraftCart(userId, provider);
+      await dbStore.clearRemoteCartSnapshot(userId, provider);
       cartReset = true;
-      logAudit({
-        provider: 'zepto',
-        action: 'zepto.cart.reset_after_order',
+      await logAudit(userId, {
+        provider,
+        action: `${provider}.cart.reset_after_order`,
         policyDecision: 'info',
         summary: `Cleared ${removedItems} draft cart item${removedItems === 1 ? '' : 's'} and remote snapshot after COD order placement.`,
         details: { orderId: result.orderId },
       });
     }
-    logAudit({
-      provider: 'zepto',
-      action: result.ok ? 'zepto.checkout.order_placed' : 'zepto.checkout.order_failed',
+    await logAudit(userId, {
+      provider,
+      action: result.ok ? `${provider}.checkout.order_placed` : `${provider}.checkout.order_failed`,
       policyDecision: result.ok ? 'allowed' : 'denied',
       summary: result.ok
-        ? `Real Zepto order placed (${result.paymentMethod}${result.orderId ? `, order ${result.orderId}` : ''}, ₹${parsed.data.confirmedTotal}).`
-        : `Zepto order confirmation failed: ${result.message.slice(0, 140)}`,
+        ? `Real ${PROVIDER_META[provider].name} order placed (${result.paymentMethod}${result.orderId ? `, order ${result.orderId}` : ''}, ₹${parsed.data.confirmedTotal}).`
+        : `${PROVIDER_META[provider].name} order confirmation failed: ${result.message.slice(0, 140)}`,
       details: {
         paymentMethod: result.paymentMethod,
         orderId: result.orderId,
@@ -1381,33 +1550,45 @@ app.post('/api/zepto/checkout/confirm', async (c) => {
     if (err instanceof ReauthRequiredError) {
       return c.json({ ok: false, error: err.message, code: err.code }, 401);
     }
-    const message = err instanceof Error ? err.message : 'Unable to place Zepto order.';
+    const message = err instanceof Error ? err.message : `Unable to place ${PROVIDER_META[provider].name} order.`;
     return c.json({ ok: false, error: message }, 502);
   }
-});
+}
 
-app.get('/api/zepto/orders/:orderId/payment-status', async (c) => {
-  const orderId = c.req.param('orderId').trim();
+app.post('/api/zepto/checkout/confirm', (c) => handleCheckoutConfirmRoute(c, 'zepto'));
+app.post('/api/stores/:provider/checkout/confirm', (c) => handleCheckoutConfirmRoute(c));
+
+async function handlePaymentStatusRoute(
+  c: Context<AuthEnv>,
+  forcedProvider?: ProviderId,
+) {
+  const userId = c.get('userId');
+  const provider = forcedProvider ?? parseProviderParam(c.req.param('provider'));
+  if (!provider) return c.json({ error: 'Invalid provider' }, 400);
+  const adapter = getStoreAdapter(provider);
+  if (!adapter) return c.json({ error: `${PROVIDER_META[provider].name} does not support live checkout.` }, 400);
+
+  const orderId = (c.req.param('orderId') ?? '').trim();
   if (!orderId || orderId.length > 128) {
     return c.json({ error: 'Invalid orderId' }, 400);
   }
-  const policy = checkPolicy('zepto', 'read', {
-    action: 'zepto.checkout.payment_status',
+  const policy = await checkPolicy(userId, provider, 'read', {
+    action: `${provider}.checkout.payment_status`,
     details: { orderId },
   });
   if (!policy.allowed) {
     return c.json({ error: policy.reason, decision: policy.decision }, policy.statusCode);
   }
   try {
-    const status = await checkZeptoPaymentStatus(orderId);
+    const status = await adapter.checkPaymentStatus(userId, orderId);
     let cartReset = false;
     if (status.paid) {
-      const removedItems = clearDraftCart('zepto');
-      clearRemoteCartSnapshot('zepto');
+      const removedItems = await dbStore.clearDraftCart(userId, provider);
+      await dbStore.clearRemoteCartSnapshot(userId, provider);
       cartReset = true;
-      logAudit({
-        provider: 'zepto',
-        action: 'zepto.cart.reset_after_payment',
+      await logAudit(userId, {
+        provider,
+        action: `${provider}.cart.reset_after_payment`,
         policyDecision: 'info',
         summary: `Payment confirmed for order ${orderId}; cleared ${removedItems} draft cart item${removedItems === 1 ? '' : 's'} and reset payment snapshot.`,
         details: { orderId, status: status.status },
@@ -1418,17 +1599,21 @@ app.get('/api/zepto/orders/:orderId/payment-status', async (c) => {
     if (err instanceof ReauthRequiredError) {
       return c.json({ error: err.message, code: err.code }, 401);
     }
-    const message = err instanceof Error ? err.message : 'Unable to check Zepto payment status.';
+    const message = err instanceof Error ? err.message : `Unable to check ${PROVIDER_META[provider].name} payment status.`;
     return c.json({ error: message }, 502);
   }
-});
+}
+
+app.get('/api/zepto/orders/:orderId/payment-status', (c) => handlePaymentStatusRoute(c, 'zepto'));
+app.get('/api/stores/:provider/orders/:orderId/payment-status', (c) => handlePaymentStatusRoute(c));
 
 // ---- Audit Logs ----
 
-app.get('/api/audit-logs', (c) => {
+app.get('/api/audit-logs', async (c) => {
+  const userId = c.get('userId');
   const limitRaw = c.req.query('limit');
   const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
-  const logs = listAuditLogs(Number.isFinite(limit) ? limit : 50);
+  const logs = await dbStore.listAuditLogs(userId, Number.isFinite(limit) ? limit : 50);
   return c.json({ logs });
 });
 
@@ -1438,11 +1623,18 @@ if (config.serveStatic) {
   const webDistAbs = join(__dirname, '..', '..', 'web', 'dist');
   if (existsSync(webDistAbs)) {
     const relativeRoot = relative(process.cwd(), webDistAbs) || '.';
+    app.use('/assets/*', async (c, next) => {
+      await next();
+      if (c.res.status === 200) {
+        c.header('Cache-Control', 'public, max-age=31536000, immutable');
+      }
+    });
     app.use('/*', serveStatic({ root: relativeRoot }));
-    app.get('*', (c, next) => {
+    app.get('*', async (c, next) => {
       if (c.req.path.startsWith('/api/')) {
         return next();
       }
+      c.header('Cache-Control', 'no-cache');
       return serveStatic({ root: relativeRoot, path: 'index.html' })(c, next);
     });
     console.log(`[ShopWithUs server] Serving static SPA from ${webDistAbs}`);
@@ -1453,16 +1645,31 @@ if (config.serveStatic) {
 
 // ---- Start Server & Graceful Shutdown ----
 
-const server = serve(
-  {
-    fetch: app.fetch,
-    port: config.port,
-  },
-  (info) => {
-    console.log(`[ShopWithUs server] listening on http://localhost:${info.port} (${config.nodeEnv})`);
-    console.log(`[ShopWithUs server] SQLite DB: ${getDatabasePath()}`);
-  },
-);
+const shouldListen = !config.isTest && process.env.QUICKSYNC_NO_LISTEN !== 'true';
+let httpServer: ReturnType<typeof serve> | null = null;
+
+if (shouldListen) {
+  void dbStore
+    .init()
+    .then(() => {
+      httpServer = serve(
+        {
+          fetch: app.fetch,
+          port: config.port,
+        },
+        (info) => {
+          console.log(`[ShopWithUs server] listening on http://localhost:${info.port} (${config.nodeEnv})`);
+          console.log(
+            `[ShopWithUs server] DB backend: ${config.cosmosEndpoint ? 'Azure Cosmos DB' : `SQLite (${getDatabasePath()})`}`,
+          );
+        },
+      );
+    })
+    .catch((err) => {
+      console.error('[ShopWithUs server] Failed to initialize database:', err);
+      process.exit(1);
+    });
+}
 
 let shuttingDown = false;
 function gracefulShutdown(signal: NodeJS.Signals): void {
@@ -1472,19 +1679,25 @@ function gracefulShutdown(signal: NodeJS.Signals): void {
 
   const forceExit = setTimeout(() => {
     console.error('[ShopWithUs server] Forced shutdown after timeout.');
-    closeDatabase();
-    process.exit(1);
-  }, 5_000);
+    void dbStore.close().finally(() => process.exit(1));
+  }, 8_000);
   forceExit.unref();
 
-  server.close(() => {
+  const finishShutdown = () => {
     clearTimeout(forceExit);
-    void Promise.all([closeAllMcpSessions(), closeOAuthLoopbackListener()]).finally(() => {
-      closeDatabase();
-      console.log('[ShopWithUs server] HTTP server, MCP sessions, loopback listener, and SQLite closed cleanly.');
-      process.exit(0);
-    });
-  });
+    void Promise.all([closeAllMcpSessions(), closeOAuthLoopbackListener()])
+      .then(() => dbStore.close())
+      .finally(() => {
+        console.log('[ShopWithUs server] HTTP server, MCP sessions, loopback listener, and DB closed cleanly.');
+        process.exit(0);
+      });
+  };
+
+  if (httpServer) {
+    httpServer.close(finishShutdown);
+  } else {
+    finishShutdown();
+  }
 }
 
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));

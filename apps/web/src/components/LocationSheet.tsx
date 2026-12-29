@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -18,9 +18,16 @@ import {
 } from '@quicksync/shared';
 import { api, type GeocodePlace } from '../api';
 import { useDialogFocusTrap } from '../lib/focusTrap';
-import { LocationMapPicker } from './LocationMapPicker';
-import { MapplsPlacePicker } from './MapplsPlacePicker';
-import { OlaMapPicker } from './OlaMapPicker';
+
+const LocationMapPicker = lazy(() =>
+  import('./LocationMapPicker').then((m) => ({ default: m.LocationMapPicker })),
+);
+const MapplsPlacePicker = lazy(() =>
+  import('./MapplsPlacePicker').then((m) => ({ default: m.MapplsPlacePicker })),
+);
+const OlaMapPicker = lazy(() =>
+  import('./OlaMapPicker').then((m) => ({ default: m.OlaMapPicker })),
+);
 
 // Flip to true once VITE_MAPPLS_ACCESS_TOKEN is active & localhost is whitelisted in Mappls Console.
 const ENABLE_MAPPLS_PICKER = false;
@@ -862,6 +869,7 @@ export function LocationSheet({
                   </div>
                 )}
 
+                <Suspense fallback={<div className="h-[220px] animate-pulse rounded-xl bg-slate-100" />}>
                 {ENABLE_MAPPLS_PICKER && mapEngine === 'mappls' ? (
                   mapplsToken ? (
                     <MapplsPlacePicker
@@ -918,6 +926,7 @@ export function LocationSheet({
                     onPick={(lat, lng) => void handleMapOrGpsPick(lat, lng)}
                   />
                 )}
+                </Suspense>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-[10.5px]">
                   <span className="inline-flex min-w-0 items-center gap-1.5 font-mono font-bold tabular-nums text-[#374151]">

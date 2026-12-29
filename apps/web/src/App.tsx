@@ -67,7 +67,69 @@ export function App() {
   const [detailGroup, setDetailGroup] = useState<ProductGroup | null>(null);
   const [locationSheetOpen, setLocationSheetOpen] = useState(false);
   const [syncModalGroup, setSyncModalGroup] = useState<ProviderCartGroup | null>(null);
-  const [initialAuthGateChecked, setInitialAuthGateChecked] = useState(false);
+  const [returnState, setReturnState] = useState<{
+    tab: 'shop' | 'cart' | 'log';
+    category: string;
+    q: string;
+    resumeCheckoutProvider: ProviderId | null;
+  }>({ tab: 'shop', category: 'All', q: '', resumeCheckoutProvider: null });
+  const [pendingResumeCheckout, setPendingResumeCheckout] = useState<ProviderId | null>(null);
+
+  const openLoginScreen = (options?: { resumeCheckoutProvider?: ProviderId | null }) => {
+    const nextReturn = {
+      tab: activeTab === 'login' ? returnState.tab : (activeTab as 'shop' | 'cart' | 'log'),
+      category: activeCategory,
+      q: searchInput,
+      resumeCheckoutProvider: options?.resumeCheckoutProvider ?? null,
+    };
+    setReturnState(nextReturn);
+    try {
+      sessionStorage.setItem('swu_return_state', JSON.stringify(nextReturn));
+    } catch {
+      // Ignore storage errors in private mode.
+    }
+    setActiveTab('login');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const buildReturnToUrl = (): string => {
+    const params = new URLSearchParams();
+    params.set('tab', returnState.tab);
+    if (returnState.category && returnState.category !== 'All') {
+      params.set('cat', returnState.category);
+    }
+    if (returnState.q.trim()) {
+      params.set('q', returnState.q.trim());
+    }
+    if (returnState.resumeCheckoutProvider) {
+      params.set('resumeCheckout', returnState.resumeCheckoutProvider);
+    }
+    return `/?${params.toString()}`;
+  };
+
+  const completeReturnAfterLogin = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['connections'] }),
+      queryClient.invalidateQueries({ queryKey: ['catalog'] }),
+      queryClient.invalidateQueries({ queryKey: ['cart'] }),
+      queryClient.invalidateQueries({ queryKey: ['audit-logs'] }),
+    ]);
+    try {
+      sessionStorage.removeItem('swu_return_state');
+    } catch {
+      // Ignore.
+    }
+    setActiveCategory(returnState.category || 'All');
+    setSearchInput(returnState.q || '');
+    setDebouncedQuery((returnState.q || '').trim());
+    if (returnState.resumeCheckoutProvider) {
+      setActiveTab('cart');
+      setPendingResumeCheckout(returnState.resumeCheckoutProvider);
+    } else {
+      setActiveTab(returnState.tab || 'shop');
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   const theme = getStoreTheme(activeStore);
 
@@ -85,23 +147,42 @@ export function App() {
     if (meta) meta.setAttribute('content', theme.headerBg);
   }, [theme]);
 
-  // Handle OAuth redirect back from provider callback (?tab=shop&connected=zepto)
+  // Handle OAuth redirect back from provider callback (?tab=shop&cat=...&q=...&connected=zepto&resumeCheckout=zepto)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const tabParam = params.get('tab');
+    const catParam = params.get('cat');
+    const qParam = params.get('q');
+    const resumeCheckout = params.get('resumeCheckout');
     const connected = params.get('connected');
     const oauthError = params.get('oauthError');
+
+    if (catParam) setActiveCategory(catParam);
+    if (qParam) {
+      setSearchInput(qParam);
+      setDebouncedQuery(qParam.trim());
+    }
     if (tabParam === 'cart' || tabParam === 'log' || tabParam === 'shop' || tabParam === 'login') {
       setActiveTab(tabParam);
     }
+    if (resumeCheckout === 'zepto' || resumeCheckout === 'blinkit') {
+      setPendingResumeCheckout(resumeCheckout);
+    }
     if (connected) {
-      showToast(`${connected === 'zepto' ? 'Zepto' : connected} connected via OAuth 2.1!`, 'success');
+      showToast(`${connected === 'zepto' ? 'Zepto' : connected} connected via OAuth 2.1! Loading current prices…`, 'success');
       void queryClient.invalidateQueries({ queryKey: ['connections'] });
+      void queryClient.invalidateQueries({ queryKey: ['catalog'] });
+      void queryClient.invalidateQueries({ queryKey: ['cart'] });
       void queryClient.invalidateQueries({ queryKey: ['audit-logs'] });
+      try {
+        sessionStorage.removeItem('swu_return_state');
+      } catch {
+        // Ignore.
+      }
     } else if (oauthError) {
       showToast(oauthError, 'error');
     }
-    if (tabParam || connected || oauthError) {
+    if (tabParam || catParam || qParam || resumeCheckout || connected || oauthError) {
       window.history.replaceState({}, '', window.location.pathname);
     }
   }, [queryClient, showToast]);
@@ -257,14 +338,15 @@ export function App() {
   const isZeptoConnected = zeptoConnection?.status === 'connected';
   const isZeptoExpired = zeptoConnection?.status === 'expired';
 
-  // Auto-show LoginView once on startup when disconnected or expired (user can still click Back to Shop).
+  // If returning from Checkout Login Gate, auto-open SyncApprovalModal once cart & connection are fresh.
   useEffect(() => {
-    if (initialAuthGateChecked || !connectionsQuery.data) return;
-    setInitialAuthGateChecked(true);
-    if (!isZeptoConnected && activeTab === 'shop') {
-      setActiveTab('login');
+    if (!pendingResumeCheckout || !isZeptoConnected) return;
+    const targetGroup = storeCartGroups.find((g) => g.provider === pendingResumeCheckout);
+    if (targetGroup && targetGroup.items.length > 0) {
+      setSyncModalGroup(targetGroup);
+      setPendingResumeCheckout(null);
     }
-  }, [connectionsQuery.data, initialAuthGateChecked, isZeptoConnected, activeTab]);
+  }, [pendingResumeCheckout, isZeptoConnected, storeCartGroups]);
 
   // If the server returns 401 / ZEPTO_REAUTH_REQUIRED (refresh token expired/revoked), route to LoginView.
   useEffect(() => {
@@ -273,7 +355,7 @@ export function App() {
       void queryClient.invalidateQueries({ queryKey: ['connections'] });
       if (activeTab !== 'login') {
         showToast('Your Zepto session expired — please sign in again with OTP.', 'warning');
-        setActiveTab('login');
+        openLoginScreen();
       }
     }
   }, [catalogQuery.error, queryClient, showToast, activeTab]);
@@ -523,10 +605,7 @@ export function App() {
 
               <button
                 type="button"
-                onClick={() => {
-                  setActiveTab('login');
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                }}
+                onClick={() => openLoginScreen()}
                 aria-label={isZeptoConnected ? 'Account' : 'Login'}
                 aria-current={activeTab === 'login' ? 'page' : undefined}
                 style={{
@@ -727,6 +806,27 @@ export function App() {
               </div>
             </div>
 
+            {/* Guest mode banner: Sign in to see the current price */}
+            {!isZeptoConnected && (
+              <div className="mx-3 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#D8C5EC] bg-white px-3.5 py-2.5 shadow-sm sm:mx-4">
+                <div className="min-w-0">
+                  <p className="text-xs font-extrabold text-[#3C006B]">
+                    Sign in to see the current price
+                  </p>
+                  <p className="text-[11px] text-[#5B5266]">
+                    You can browse near-real pincode items now and sign in anytime or at checkout.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openLoginScreen()}
+                  className="shrink-0 rounded-lg bg-[#EF1362] px-3.5 py-2 text-xs font-extrabold text-white shadow-sm transition hover:brightness-95 active:scale-95"
+                >
+                  Sign in for Live Prices
+                </button>
+              </div>
+            )}
+
             {/* Pincode mismatch warning (user pincode always takes precedence) */}
             {catalogQuery.data?.meta?.pincodeMismatch && catalogQuery.data?.meta?.pincodeMessage && (
               <div
@@ -918,7 +1018,14 @@ export function App() {
             providers={storeCartGroups}
             onSetCartQty={handleSetCartQty}
             onClearStore={(provider) => clearCartMutation.mutate(provider)}
-            onReviewAndSync={(group) => setSyncModalGroup(group)}
+            onReviewAndSync={(group) => {
+              if (group.provider === 'zepto' && !isZeptoConnected) {
+                showToast('Sign in with Zepto OTP to sync your cart and checkout.', 'info');
+                openLoginScreen({ resumeCheckoutProvider: group.provider });
+                return;
+              }
+              setSyncModalGroup(group);
+            }}
             onGoShop={() => setActiveTab('shop')}
             isBusy={setCartItemMutation.isPending || clearCartMutation.isPending}
           />
@@ -939,11 +1046,14 @@ export function App() {
             connection={zeptoConnection}
             isLoading={connectionsQuery.isLoading}
             onBackToShop={() => {
-              setActiveTab('shop');
+              setActiveTab(returnState.tab || 'shop');
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
             onStartOAuth={async (mobileNumber) => {
-              const res = await api.startOAuth('zepto', mobileNumber);
+              const res = await api.startOAuth('zepto', {
+                mobileNumber,
+                returnTo: buildReturnToUrl(),
+              });
               showToast(
                 res.mode === 'ready'
                   ? res.callbackMode === 'auto'
@@ -958,27 +1068,14 @@ export function App() {
               const refreshed = await connectionsQuery.refetch();
               const zepto = (refreshed.data ?? []).find((c) => c.provider === 'zepto');
               if (zepto?.status === 'connected') {
-                await Promise.all([
-                  queryClient.invalidateQueries({ queryKey: ['catalog'] }),
-                  queryClient.invalidateQueries({ queryKey: ['cart'] }),
-                  queryClient.invalidateQueries({ queryKey: ['audit-logs'] }),
-                ]);
+                await completeReturnAfterLogin();
                 showToast('Signed in and synced with Zepto OAuth!', 'success');
-                setActiveTab('shop');
-                window.scrollTo({ top: 0, behavior: 'smooth' });
               }
             }}
             onCompleteManualOAuth={async (callbackUrl, mobileNumber) => {
               await api.completeManualOAuthCallback('zepto', callbackUrl, mobileNumber);
-              await Promise.all([
-                queryClient.invalidateQueries({ queryKey: ['connections'] }),
-                queryClient.invalidateQueries({ queryKey: ['catalog'] }),
-                queryClient.invalidateQueries({ queryKey: ['cart'] }),
-                queryClient.invalidateQueries({ queryKey: ['audit-logs'] }),
-              ]);
+              await completeReturnAfterLogin();
               showToast('Signed in and synced with Zepto OAuth!', 'success');
-              setActiveTab('shop');
-              window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
             onLogout={async () => {
               await api.revokeConnection('zepto');

@@ -25,8 +25,7 @@ WORKDIR /app
 
 ENV NODE_ENV=production \
     PORT=3001 \
-    SERVE_STATIC=true \
-    QUICKSYNC_DB_PATH=/app/data/quicksync.sqlite
+    SERVE_STATIC=true
 
 COPY --from=builder /app/package.json /app/package-lock.json /app/tsconfig.base.json ./
 COPY --from=builder /app/node_modules ./node_modules
@@ -39,7 +38,6 @@ COPY --from=builder /app/apps/web/dist ./apps/web/dist
 RUN mkdir -p /app/data && chown -R node:node /app/data
 
 USER node
-VOLUME ["/app/data"]
 EXPOSE 3001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

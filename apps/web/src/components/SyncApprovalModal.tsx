@@ -494,7 +494,7 @@ export function SyncApprovalModal({
                   </div>
                 </div>
                 <div className="mt-2.5 flex items-center justify-between border-t border-[#E2E8F0] pt-2.5 text-sm font-extrabold text-[#181818]">
-                  <span>Estimated To Pay</span>
+                  <span>Total To Pay</span>
                   <span className="tabular-nums font-display text-base">
                     {formatINR(group.bill.grandTotal)}
                   </span>

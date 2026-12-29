@@ -10,15 +10,7 @@ import {
   SyncJob,
   SyncStepEvent,
 } from '@quicksync/shared';
-import {
-  createSyncJob,
-  getProviderConnection,
-  getRemoteCartSnapshot,
-  getSyncJob,
-  listDraftCartItems,
-  saveRemoteCartSnapshot,
-  updateSyncJob,
-} from './db.js';
+import { dbStore } from './db.js';
 import { McpProviderCartAdapter } from './mcpClient.js';
 import { logAudit } from './policy.js';
 
@@ -61,10 +53,13 @@ export interface ProviderCartAdapter {
  * Blinkit deep-link-only handoff adapter (no public cart-write MCP API).
  */
 class DeepLinkHandoffAdapter implements ProviderCartAdapter {
-  constructor(public readonly provider: ProviderId) {}
+  constructor(
+    public readonly userId: string,
+    public readonly provider: ProviderId,
+  ) {}
 
   async fetchRemoteCart(): Promise<RemoteCartSnapshot | null> {
-    return getRemoteCartSnapshot(this.provider);
+    return dbStore.getRemoteCartSnapshot(this.userId, this.provider);
   }
 
   async applyMutationsAndVerify(
@@ -111,13 +106,13 @@ class DeepLinkHandoffAdapter implements ProviderCartAdapter {
   }
 }
 
-function getAdapter(provider: ProviderId): ProviderCartAdapter {
+async function getAdapter(userId: string, provider: ProviderId): Promise<ProviderCartAdapter> {
   if (provider === 'blinkit') {
-    return new DeepLinkHandoffAdapter(provider);
+    return new DeepLinkHandoffAdapter(userId, provider);
   }
-  const conn = getProviderConnection(provider);
+  const conn = await dbStore.getProviderConnection(userId, provider);
   if (conn.status === 'connected' && conn.hasStoredCredentials) {
-    return new McpProviderCartAdapter(provider);
+    return new McpProviderCartAdapter(userId, provider);
   }
   throw new Error(`${PROVIDER_META[provider].name} is not connected. Connect your account via OAuth first.`);
 }
@@ -194,8 +189,13 @@ export function computeCartDiff(
   return diff;
 }
 
-function emitEvent(jobId: string, event: SyncStreamEvent): void {
-  const listeners = jobListeners.get(jobId);
+function listenerKey(userId: string, jobId: string): string {
+  return `${userId}:${jobId}`;
+}
+
+function emitEvent(userId: string, jobId: string, event: SyncStreamEvent): void {
+  const key = listenerKey(userId, jobId);
+  const listeners = jobListeners.get(key);
   if (!listeners) return;
   for (const listener of listeners) {
     try {
@@ -205,16 +205,19 @@ function emitEvent(jobId: string, event: SyncStreamEvent): void {
     }
   }
   if (event.type === 'done') {
-    jobListeners.delete(jobId);
+    jobListeners.delete(key);
   }
 }
 
 /**
- * Subscribe to real-time SSE updates for a sync job.
- * Replays recorded steps and immediately finishes if the job has already terminated.
+ * Subscribe to real-time SSE updates for a user's sync job.
  */
-export function subscribeJob(jobId: string, listener: SyncListener): () => void {
-  const existing = getSyncJob(jobId);
+export async function subscribeJob(
+  userId: string,
+  jobId: string,
+  listener: SyncListener,
+): Promise<() => void> {
+  const existing = await dbStore.getSyncJob(userId, jobId);
   if (!existing) {
     return () => {};
   }
@@ -228,50 +231,53 @@ export function subscribeJob(jobId: string, listener: SyncListener): () => void 
     return () => {};
   }
 
-  let set = jobListeners.get(jobId);
+  const key = listenerKey(userId, jobId);
+  let set = jobListeners.get(key);
   if (!set) {
     set = new Set();
-    jobListeners.set(jobId, set);
+    jobListeners.set(key, set);
   }
   set.add(listener);
 
   return () => {
-    const current = jobListeners.get(jobId);
+    const current = jobListeners.get(key);
     if (!current) return;
     current.delete(listener);
     if (current.size === 0) {
-      jobListeners.delete(jobId);
+      jobListeners.delete(key);
     }
   };
 }
 
-function recordStep(
+async function recordStep(
+  userId: string,
   jobId: string,
   steps: SyncStepEvent[],
   step: SyncStepEvent,
   jobStatus: SyncJob['status'],
-): void {
+): Promise<void> {
   const idx = steps.findIndex((s) => s.step === step.step);
   if (idx >= 0) {
     steps[idx] = step;
   } else {
     steps.push(step);
   }
-  updateSyncJob(jobId, { status: jobStatus, steps });
-  emitEvent(jobId, { type: 'step', data: { jobId, step, jobStatus } });
+  await dbStore.updateSyncJob(userId, jobId, { status: jobStatus, steps });
+  emitEvent(userId, jobId, { type: 'step', data: { jobId, step, jobStatus } });
 }
 
-export function startCartSyncJob(
+export async function startCartSyncJob(
+  userId: string,
   provider: ProviderId,
   userApproved: boolean,
   note?: string,
-): SyncJob {
-  const draftItems = listDraftCartItems(provider);
-  const existingRemote = getRemoteCartSnapshot(provider);
+): Promise<SyncJob> {
+  const draftItems = await dbStore.listDraftCartItems(userId, provider);
+  const existingRemote = await dbStore.getRemoteCartSnapshot(userId, provider);
   const diff = computeCartDiff(draftItems, existingRemote);
   const jobId = `sync-${randomUUID().slice(0, 10)}`;
 
-  const job = createSyncJob({
+  const job = await dbStore.createSyncJob(userId, {
     id: jobId,
     provider,
     status: 'queued',
@@ -281,25 +287,26 @@ export function startCartSyncJob(
   });
 
   // Run async pipeline without blocking the HTTP response.
-  void runSyncPipeline(jobId, provider, draftItems, diff, note);
+  void runSyncPipeline(userId, jobId, provider, draftItems, diff, note);
 
   return job;
 }
 
 async function runSyncPipeline(
+  userId: string,
   jobId: string,
   provider: ProviderId,
   draftItems: DraftCartItem[],
   diff: CartDiffEntry[],
   note?: string,
 ): Promise<void> {
-  const adapter = getAdapter(provider);
+  const adapter = await getAdapter(userId, provider);
   const meta = PROVIDER_META[provider];
   const steps: SyncStepEvent[] = [];
 
   try {
-    // Step 1: Fetch current remote cart
-    recordStep(
+    await recordStep(
+      userId,
       jobId,
       steps,
       {
@@ -313,7 +320,8 @@ async function runSyncPipeline(
     );
     const remoteBefore = await adapter.fetchRemoteCart(draftItems);
     await sleep(280);
-    recordStep(
+    await recordStep(
+      userId,
       jobId,
       steps,
       {
@@ -329,8 +337,8 @@ async function runSyncPipeline(
       'syncing',
     );
 
-    // Step 2: Compute diff & check stock / max_qty caps
-    recordStep(
+    await recordStep(
+      userId,
       jobId,
       steps,
       {
@@ -343,12 +351,13 @@ async function runSyncPipeline(
       'syncing',
     );
     const freshDiff = computeCartDiff(draftItems, remoteBefore);
-    updateSyncJob(jobId, { diff: freshDiff });
+    await dbStore.updateSyncJob(userId, jobId, { diff: freshDiff });
     const adds = freshDiff.filter((d) => d.changeType === 'add').length;
     const updates = freshDiff.filter((d) => d.changeType === 'update').length;
     const removes = freshDiff.filter((d) => d.changeType === 'remove').length;
     await sleep(320);
-    recordStep(
+    await recordStep(
+      userId,
       jobId,
       steps,
       {
@@ -362,7 +371,6 @@ async function runSyncPipeline(
       'syncing',
     );
 
-    // Step 3: Apply approved cart mutations (honest deep-link handoff for Blinkit)
     const isLiveMcp = adapter instanceof McpProviderCartAdapter;
     const step3Label =
       provider === 'blinkit'
@@ -370,7 +378,8 @@ async function runSyncPipeline(
         : isLiveMcp
           ? `Syncing approved cart to live ${meta.name} MCP`
           : `Applying approved cart mutations on ${meta.name}`;
-    recordStep(
+    await recordStep(
+      userId,
       jobId,
       steps,
       {
@@ -383,8 +392,9 @@ async function runSyncPipeline(
       'syncing',
     );
     const { snapshot, hasConflict, summaryDetail } = await adapter.applyMutationsAndVerify(draftItems, freshDiff);
-    saveRemoteCartSnapshot(snapshot);
-    recordStep(
+    await dbStore.saveRemoteCartSnapshot(userId, snapshot);
+    await recordStep(
+      userId,
       jobId,
       steps,
       {
@@ -401,8 +411,8 @@ async function runSyncPipeline(
       'syncing',
     );
 
-    // Step 4: Re-fetch authoritative cart, fees, GST & grand total
-    recordStep(
+    await recordStep(
+      userId,
       jobId,
       steps,
       {
@@ -415,7 +425,8 @@ async function runSyncPipeline(
       'syncing',
     );
     await sleep(isLiveMcp ? 120 : 340);
-    recordStep(
+    await recordStep(
+      userId,
       jobId,
       steps,
       {
@@ -429,9 +440,9 @@ async function runSyncPipeline(
       'syncing',
     );
 
-    // Step 5: Verification complete
     const finalStatus: SyncJob['status'] = hasConflict ? 'conflict' : 'verified';
-    recordStep(
+    await recordStep(
+      userId,
       jobId,
       steps,
       {
@@ -445,16 +456,16 @@ async function runSyncPipeline(
       finalStatus,
     );
 
-    const finalized = updateSyncJob(jobId, {
+    const finalized = (await dbStore.updateSyncJob(userId, jobId, {
       status: finalStatus,
       diff: freshDiff,
       steps,
       remoteCart: snapshot,
       completedAt: new Date().toISOString(),
       errorMessage: null,
-    })!;
+    }))!;
 
-    logAudit({
+    await logAudit(userId, {
       provider,
       action: `${provider}.cart_sync.completed`,
       policyDecision: 'info',
@@ -469,10 +480,11 @@ async function runSyncPipeline(
       },
     });
 
-    emitEvent(jobId, { type: 'done', data: { job: finalized } });
+    emitEvent(userId, jobId, { type: 'done', data: { job: finalized } });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unexpected sync failure';
-    recordStep(
+    await recordStep(
+      userId,
       jobId,
       steps,
       {
@@ -486,14 +498,14 @@ async function runSyncPipeline(
       'failed',
     );
 
-    const failed = updateSyncJob(jobId, {
+    const failed = (await dbStore.updateSyncJob(userId, jobId, {
       status: 'failed',
       steps,
       completedAt: new Date().toISOString(),
       errorMessage: message,
-    })!;
+    }))!;
 
-    logAudit({
+    await logAudit(userId, {
       provider,
       action: `${provider}.cart_sync.failed`,
       policyDecision: 'denied',
@@ -501,6 +513,6 @@ async function runSyncPipeline(
       details: { jobId, diffCount: diff.length },
     });
 
-    emitEvent(jobId, { type: 'done', data: { job: failed } });
+    emitEvent(userId, jobId, { type: 'done', data: { job: failed } });
   }
 }

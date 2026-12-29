@@ -10,7 +10,10 @@ import {
 process.env.QUICKSYNC_VAULT_KEY =
   '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
+const TEST_USER = 'user-security-test';
+
 const mockAuditLogs: Array<{
+  userId: string;
   provider: ProviderId | 'system';
   action: string;
   policyDecision: 'allowed' | 'prompted' | 'denied' | 'info';
@@ -28,19 +31,21 @@ const mockPermissions: Record<
 
 // Mock ./db.js so importing policy.ts never opens or mutates quicksync.sqlite.
 vi.mock('./db.js', () => ({
-  getProviderConnection: (provider: ProviderId): ProviderConnection => ({
-    provider,
-    meta: PROVIDER_META[provider],
-    status: 'connected',
-    accountLabel: null,
-    readPermission: mockPermissions[provider].readPermission,
-    cartWritePermission: mockPermissions[provider].cartWritePermission,
-    hasStoredCredentials: false,
-    expiresAt: null,
-    updatedAt: new Date(0).toISOString(),
-  }),
-  insertAuditLog: (entry: (typeof mockAuditLogs)[number]) => {
-    mockAuditLogs.push(entry);
+  dbStore: {
+    getProviderConnection: async (_userId: string, provider: ProviderId): Promise<ProviderConnection> => ({
+      provider,
+      meta: PROVIDER_META[provider],
+      status: 'connected',
+      accountLabel: null,
+      readPermission: mockPermissions[provider].readPermission,
+      cartWritePermission: mockPermissions[provider].cartWritePermission,
+      hasStoredCredentials: false,
+      expiresAt: null,
+      updatedAt: new Date(0).toISOString(),
+    }),
+    insertAuditLog: async (userId: string, entry: Omit<(typeof mockAuditLogs)[number], 'userId'>) => {
+      mockAuditLogs.push({ userId, ...entry });
+    },
   },
 }));
 
@@ -48,7 +53,7 @@ const { decryptSecret, encryptSecret, maskSecret } = await import('./vault.js');
 const { checkPolicy } = await import('./policy.js');
 
 describe('vault encryption helpers', () => {
-  it('round-trips secrets through encryptSecret and decryptSecret', () => {
+  it('round-trips secrets through encryptSecret and decryptSecret with v2 + AAD', () => {
     const samples = [
       'oauth_token_super_secret_123456',
       JSON.stringify({ accessToken: 'abc', refreshToken: 'xyz' }),
@@ -56,19 +61,20 @@ describe('vault encryption helpers', () => {
       '',
     ];
     for (const secret of samples) {
-      const encrypted = encryptSecret(secret);
-      expect(encrypted.startsWith('v1:')).toBe(true);
-      expect(encrypted.split(':')).toHaveLength(4);
+      const encrypted = encryptSecret(secret, 'user-a:zepto');
+      expect(encrypted.startsWith('v2:k1:')).toBe(true);
+      expect(encrypted.split(':')).toHaveLength(5);
       expect(encrypted).not.toContain(secret === '' ? 'NON_EMPTY_SENTINEL' : secret);
-      expect(decryptSecret(encrypted)).toBe(secret);
+      expect(decryptSecret(encrypted, 'user-a:zepto')).toBe(secret);
+      expect(() => decryptSecret(encrypted, 'user-b:zepto')).toThrow();
     }
   });
 
   it('uses a unique random IV for every encryption call', () => {
     const payloadA = encryptSecret('same-plaintext-secret');
     const payloadB = encryptSecret('same-plaintext-secret');
-    const ivA = payloadA.split(':')[1];
-    const ivB = payloadB.split(':')[1];
+    const ivA = payloadA.split(':')[2];
+    const ivB = payloadB.split(':')[2];
 
     expect(payloadA).not.toBe(payloadB);
     expect(ivA).not.toBe(ivB);
@@ -78,23 +84,20 @@ describe('vault encryption helpers', () => {
 
   it('throws on tampered ciphertext, authTag, or invalid format', () => {
     const encrypted = encryptSecret('tamper-sensitive-token');
-    const [version, iv, tag, ciphertext] = encrypted.split(':');
+    const [version, keyId, iv, tag, ciphertext] = encrypted.split(':');
 
-    // Flip a byte in ciphertext
     const ctBuf = Buffer.from(ciphertext, 'base64');
     ctBuf[0] ^= 0xff;
     expect(() =>
-      decryptSecret([version, iv, tag, ctBuf.toString('base64')].join(':')),
+      decryptSecret([version, keyId, iv, tag, ctBuf.toString('base64')].join(':')),
     ).toThrow();
 
-    // Flip a byte in authTag
     const tagBuf = Buffer.from(tag, 'base64');
     tagBuf[0] ^= 0xff;
     expect(() =>
-      decryptSecret([version, iv, tagBuf.toString('base64'), ciphertext].join(':')),
+      decryptSecret([version, keyId, iv, tagBuf.toString('base64'), ciphertext].join(':')),
     ).toThrow();
 
-    // Invalid format strings
     expect(() => decryptSecret('invalid-payload')).toThrow('Invalid encrypted vault payload format');
     expect(() => decryptSecret(`v2:${iv}:${tag}:${ciphertext}`)).toThrow(
       'Invalid encrypted vault payload format',
@@ -121,8 +124,8 @@ describe('Sentinel policy gate (checkPolicy)', () => {
     mockPermissions.blinkit = { readPermission: 'allow', cartWritePermission: 'deny' };
   });
 
-  it('prompts (403) unapproved cart_write when permission is ask', () => {
-    const result = checkPolicy('zepto', 'cart_write', { userApproved: false });
+  it('prompts (403) unapproved cart_write when permission is ask', async () => {
+    const result = await checkPolicy(TEST_USER, 'zepto', 'cart_write', { userApproved: false });
     expect(result.allowed).toBe(false);
     expect(result.decision).toBe('prompted');
     expect(result.statusCode).toBe(403);
@@ -131,9 +134,9 @@ describe('Sentinel policy gate (checkPolicy)', () => {
     expect(mockAuditLogs[0].policyDecision).toBe('prompted');
   });
 
-  it('prompts (403) unapproved cart_write even when permission is allow', () => {
+  it('prompts (403) unapproved cart_write even when permission is allow', async () => {
     mockPermissions.zepto.cartWritePermission = 'allow';
-    const result = checkPolicy('zepto', 'cart_write');
+    const result = await checkPolicy(TEST_USER, 'zepto', 'cart_write');
     expect(result.allowed).toBe(false);
     expect(result.decision).toBe('prompted');
     expect(result.statusCode).toBe(403);
@@ -142,8 +145,8 @@ describe('Sentinel policy gate (checkPolicy)', () => {
     expect(mockAuditLogs[0].policyDecision).toBe('prompted');
   });
 
-  it('hard-blocks (403 denied) when permission is deny even if userApproved is true', () => {
-    const result = checkPolicy('blinkit', 'cart_write', { userApproved: true });
+  it('hard-blocks (403 denied) when permission is deny even if userApproved is true', async () => {
+    const result = await checkPolicy(TEST_USER, 'blinkit', 'cart_write', { userApproved: true });
     expect(result.allowed).toBe(false);
     expect(result.decision).toBe('denied');
     expect(result.statusCode).toBe(403);
@@ -152,8 +155,8 @@ describe('Sentinel policy gate (checkPolicy)', () => {
     expect(mockAuditLogs[0].policyDecision).toBe('denied');
   });
 
-  it('permits (200 allowed) approved cart_write for both ask and allow permissions', () => {
-    const askApproved = checkPolicy('zepto', 'cart_write', { userApproved: true });
+  it('permits (200 allowed) approved cart_write for both ask and allow permissions', async () => {
+    const askApproved = await checkPolicy(TEST_USER, 'zepto', 'cart_write', { userApproved: true });
     expect(askApproved).toMatchObject({
       allowed: true,
       decision: 'allowed',
@@ -162,7 +165,7 @@ describe('Sentinel policy gate (checkPolicy)', () => {
     });
 
     mockPermissions.zepto.cartWritePermission = 'allow';
-    const allowApproved = checkPolicy('zepto', 'cart_write', { userApproved: true });
+    const allowApproved = await checkPolicy(TEST_USER, 'zepto', 'cart_write', { userApproved: true });
     expect(allowApproved).toMatchObject({
       allowed: true,
       decision: 'allowed',
@@ -174,45 +177,45 @@ describe('Sentinel policy gate (checkPolicy)', () => {
     expect(mockAuditLogs.every((entry) => entry.policyDecision === 'allowed')).toBe(true);
   });
 
-  it('enforces read permission levels (allow vs ask vs deny)', () => {
-    expect(checkPolicy('zepto', 'read')).toMatchObject({
+  it('enforces read permission levels (allow vs ask vs deny)', async () => {
+    expect(await checkPolicy(TEST_USER, 'zepto', 'read')).toMatchObject({
       allowed: true,
       decision: 'allowed',
       statusCode: 200,
     });
 
     mockPermissions.zepto.readPermission = 'ask';
-    expect(checkPolicy('zepto', 'read', { userApproved: false })).toMatchObject({
+    expect(await checkPolicy(TEST_USER, 'zepto', 'read', { userApproved: false })).toMatchObject({
       allowed: false,
       decision: 'prompted',
       statusCode: 403,
     });
-    expect(checkPolicy('zepto', 'read', { userApproved: true })).toMatchObject({
+    expect(await checkPolicy(TEST_USER, 'zepto', 'read', { userApproved: true })).toMatchObject({
       allowed: true,
       decision: 'allowed',
       statusCode: 200,
     });
 
     mockPermissions.zepto.readPermission = 'deny';
-    expect(checkPolicy('zepto', 'read', { userApproved: true })).toMatchObject({
+    expect(await checkPolicy(TEST_USER, 'zepto', 'read', { userApproved: true })).toMatchObject({
       allowed: false,
       decision: 'denied',
       statusCode: 403,
     });
   });
 
-  it('enforces explicit approval and deny check on order_place', () => {
-    expect(checkPolicy('zepto', 'order_place', { userApproved: false })).toMatchObject({
+  it('enforces explicit approval and deny check on order_place', async () => {
+    expect(await checkPolicy(TEST_USER, 'zepto', 'order_place', { userApproved: false })).toMatchObject({
       allowed: false,
       decision: 'prompted',
       statusCode: 403,
     });
-    expect(checkPolicy('zepto', 'order_place', { userApproved: true })).toMatchObject({
+    expect(await checkPolicy(TEST_USER, 'zepto', 'order_place', { userApproved: true })).toMatchObject({
       allowed: true,
       decision: 'allowed',
       statusCode: 200,
     });
-    expect(checkPolicy('blinkit', 'order_place', { userApproved: true })).toMatchObject({
+    expect(await checkPolicy(TEST_USER, 'blinkit', 'order_place', { userApproved: true })).toMatchObject({
       allowed: false,
       decision: 'denied',
       statusCode: 403,

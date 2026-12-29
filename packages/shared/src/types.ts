@@ -158,6 +158,8 @@ export interface ProductOffer {
   imageUrl: string;
   deepLinkUrl: string;
   sourceType: SourceType;
+  priceSource?: 'live' | 'near_real' | 'reference';
+  priceUpdatedAt?: string | null;
   fetchedAt: string;
   externalMeta?: ExternalSkuMeta | null;
 }

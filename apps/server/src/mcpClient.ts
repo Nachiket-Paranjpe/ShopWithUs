@@ -26,20 +26,10 @@ import {
 } from '@quicksync/shared';
 import { z } from 'zod';
 import { config } from './config.js';
-import {
-  consumeOAuthSession,
-  getDefaultLocation,
-  getOrCreateProviderDeviceId,
-  getProviderConnection,
-  getRawEncryptedCredentials,
-  getRemoteCartSnapshot,
-  markProviderExpired,
-  saveOAuthSession,
-  storeProviderEncryptedCredentials,
-} from './db.js';
+import { dbStore } from './db.js';
 import { logAudit } from './policy.js';
 import type { ProviderCartAdapter } from './syncEngine.js';
-import { decryptSecret, encryptSecret, maskSecret } from './vault.js';
+import { decryptSecret, encryptSecret, maskSecret, needsVaultReencrypt } from './vault.js';
 
 const OAUTH_SESSION_TTL_MS = 10 * 60 * 1000;
 const REFRESH_SKEW_MS = 5 * 60 * 1000;
@@ -355,9 +345,20 @@ export interface OAuthStartResult {
   error?: string;
 }
 
+export function sanitizeReturnToPath(raw?: string | null): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return '/?tab=shop';
+  // Allow only relative app paths (`/?...` or `/...`), never protocol-relative `//` or external URLs.
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return trimmed;
+  }
+  return '/?tab=shop';
+}
+
 export async function createOAuthStartSession(
+  userId: string,
   provider: ProviderId,
-  options?: { mobileNumber?: string },
+  options?: { mobileNumber?: string; returnTo?: string | null },
 ): Promise<OAuthStartResult> {
   const mcpEndpoint = getProviderMcpUrl(provider);
   const meta = PROVIDER_META[provider];
@@ -367,7 +368,7 @@ export async function createOAuthStartSession(
   const mobileMasked = normalizedMobile ? maskIndianMobile(normalizedMobile) : null;
 
   if (provider === 'blinkit' || !mcpEndpoint) {
-    logAudit({
+    await logAudit(userId, {
       provider,
       action: `${provider}.oauth.unsupported`,
       policyDecision: 'info',
@@ -395,7 +396,7 @@ export async function createOAuthStartSession(
 
   const discovery = await discoverOAuthServer(mcpEndpoint);
   if (!discovery.ok || !discovery.metadata) {
-    logAudit({
+    await logAudit(userId, {
       provider,
       action: `${provider}.oauth.discovery_failed`,
       policyDecision: 'info',
@@ -433,7 +434,7 @@ export async function createOAuthStartSession(
     if (reg.ok && reg.clientId) {
       clientId = reg.clientId;
       registeredDynamically = true;
-      logAudit({
+      await logAudit(userId, {
         provider,
         action: `${provider}.oauth.dcr_registered`,
         policyDecision: 'info',
@@ -441,7 +442,7 @@ export async function createOAuthStartSession(
         details: { registrationEndpoint: discovery.metadata.registration_endpoint, redirectUri },
       });
     } else {
-      logAudit({
+      await logAudit(userId, {
         provider,
         action: `${provider}.oauth.dcr_failed`,
         policyDecision: 'info',
@@ -451,7 +452,7 @@ export async function createOAuthStartSession(
   }
 
   if (!clientId) {
-    logAudit({
+    await logAudit(userId, {
       provider,
       action: `${provider}.oauth.setup_required`,
       policyDecision: 'info',
@@ -479,21 +480,24 @@ export async function createOAuthStartSession(
   const challenge = generateCodeChallenge(verifier);
   const state = generateState();
   const expiresAt = new Date(Date.now() + OAUTH_SESSION_TTL_MS).toISOString();
+  const safeReturnTo = sanitizeReturnToPath(options?.returnTo);
 
-  saveOAuthSession({
+  await dbStore.saveOAuthSession(userId, {
     state,
     provider,
-    // Store verifier + resolved clientId (+ optional mobile number) encrypted together
+    // Store verifier + resolved clientId (+ optional mobile number) encrypted with userId-bound AAD.
     codeVerifierEncrypted: encryptSecret(
       JSON.stringify({
         verifier,
         clientId,
         ...(normalizedMobile ? { mobileNumber: normalizedMobile } : {}),
       }),
+      `${userId}:${provider}:pkce`,
     ),
     redirectUri,
     authorizationEndpoint: discovery.metadata.authorization_endpoint,
     tokenEndpoint: discovery.metadata.token_endpoint,
+    returnTo: safeReturnTo,
     expiresAt,
   });
 
@@ -518,7 +522,7 @@ export async function createOAuthStartSession(
         : 'mcp:tools mcp:resources mcp:prompts';
   authUrl.searchParams.set('scope', defaultScopes);
 
-  logAudit({
+  await logAudit(userId, {
     provider,
     action: `${provider}.oauth.started`,
     policyDecision: 'info',
@@ -546,7 +550,10 @@ export async function createOAuthStartSession(
  * Best-effort RFC 7009 remote token revocation (used by Zepto via `revocation_endpoint`).
  * Never throws so local credential wiping always completes safely.
  */
-export async function revokeProviderTokenRemote(provider: ProviderId): Promise<{
+export async function revokeProviderTokenRemote(
+  userId: string,
+  provider: ProviderId,
+): Promise<{
   attempted: boolean;
   revoked: boolean;
   detail: string;
@@ -555,7 +562,7 @@ export async function revokeProviderTokenRemote(provider: ProviderId): Promise<{
   if (!mcpEndpoint) {
     return { attempted: false, revoked: false, detail: 'No MCP endpoint configured.' };
   }
-  const tokenResult = readStoredAccessTokenForRevoke(provider);
+  const tokenResult = await readStoredAccessTokenForRevoke(userId, provider);
   if (!tokenResult) {
     return { attempted: false, revoked: false, detail: 'No stored access token to revoke.' };
   }
@@ -608,10 +615,12 @@ export interface OAuthCallbackResult {
   tokenType?: string;
   scope?: string | null;
   expiresAt?: string | null;
+  returnTo?: string | null;
   error?: string;
 }
 
 export async function handleOAuthCallback(
+  userId: string,
   provider: ProviderId,
   code: string,
   state: string,
@@ -625,9 +634,9 @@ export async function handleOAuthCallback(
     };
   }
 
-  const session = consumeOAuthSession(state);
+  const session = await dbStore.consumeOAuthSession(userId, state);
   if (!session || session.provider !== provider) {
-    logAudit({
+    await logAudit(userId, {
       provider,
       action: `${provider}.oauth.callback_invalid_state`,
       policyDecision: 'denied',
@@ -654,7 +663,7 @@ export async function handleOAuthCallback(
     ? normalizeIndianMobile(options.mobileNumber)
     : null;
   try {
-    const rawSecret = decryptSecret(session.codeVerifierEncrypted);
+    const rawSecret = decryptSecret(session.codeVerifierEncrypted, `${userId}:${provider}:pkce`);
     if (rawSecret.startsWith('{')) {
       const parsedPayload = JSON.parse(rawSecret) as {
         verifier?: string;
@@ -706,7 +715,7 @@ export async function handleOAuthCallback(
 
     const contentType = tokenRes.headers.get('content-type') ?? '';
     if (!tokenRes.ok || !contentType.toLowerCase().includes('json')) {
-      logAudit({
+      await logAudit(userId, {
         provider,
         action: `${provider}.oauth.token_exchange_failed`,
         policyDecision: 'denied',
@@ -749,16 +758,18 @@ export async function handleOAuthCallback(
         mobileMasked,
         obtainedAt: new Date().toISOString(),
       }),
+      `${userId}:${provider}`,
     );
 
-    const connection = storeProviderEncryptedCredentials(
+    const connection = await dbStore.storeProviderEncryptedCredentials(
+      userId,
       provider,
       encrypted,
       accountLabel,
       expiresAt,
     );
 
-    logAudit({
+    await logAudit(userId, {
       provider,
       action: `${provider}.oauth.connected`,
       policyDecision: 'info',
@@ -773,10 +784,11 @@ export async function handleOAuthCallback(
       tokenType: parsed.data.token_type,
       scope: parsed.data.scope ?? null,
       expiresAt,
+      returnTo: session.returnTo ?? null,
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Token exchange network error';
-    logAudit({
+    await logAudit(userId, {
       provider,
       action: `${provider}.oauth.token_exchange_error`,
       policyDecision: 'denied',
@@ -809,22 +821,39 @@ export type TokenResolution =
   | { ok: true; token: string; refreshed: boolean }
   | { ok: false; reason: string; reauthRequired: boolean };
 
-const refreshLocks = new Map<ProviderId, Promise<TokenResolution>>();
+const refreshLocks = new Map<string, Promise<TokenResolution>>();
 
-function decodeStoredCredential(encryptedCredentials: string): StoredCredentialPayload | null {
+function sessionKey(userId: string, provider: ProviderId): string {
+  return `${userId}:${provider}`;
+}
+
+function decodeStoredCredential(
+  userId: string,
+  provider: ProviderId,
+  encryptedCredentials: string,
+): StoredCredentialPayload | null {
+  const aad = sessionKey(userId, provider);
   try {
-    return JSON.parse(decryptSecret(encryptedCredentials)) as StoredCredentialPayload;
+    return JSON.parse(decryptSecret(encryptedCredentials, aad)) as StoredCredentialPayload;
   } catch {
+    if (encryptedCredentials.startsWith('v1:')) {
+      try {
+        return JSON.parse(decryptSecret(encryptedCredentials)) as StoredCredentialPayload;
+      } catch {
+        return null;
+      }
+    }
     return null;
   }
 }
 
-function readStoredAccessTokenForRevoke(
+async function readStoredAccessTokenForRevoke(
+  userId: string,
   provider: ProviderId,
-): { token: string; clientId: string | null } | null {
-  const raw = getRawEncryptedCredentials(provider);
+): Promise<{ token: string; clientId: string | null } | null> {
+  const raw = await dbStore.getRawEncryptedCredentials(userId, provider);
   if (!raw || !raw.encryptedCredentials) return null;
-  const decoded = decodeStoredCredential(raw.encryptedCredentials);
+  const decoded = decodeStoredCredential(userId, provider, raw.encryptedCredentials);
   if (!decoded) return null;
   const token =
     decoded.type === 'oauth2'
@@ -839,23 +868,27 @@ function readStoredAccessTokenForRevoke(
 /**
  * Returns non-secret token capability metadata safe to expose to the UI.
  */
-export function getConnectionTokenMeta(provider: ProviderId): { hasRefreshToken: boolean } {
-  const raw = getRawEncryptedCredentials(provider);
+export async function getConnectionTokenMeta(
+  userId: string,
+  provider: ProviderId,
+): Promise<{ hasRefreshToken: boolean }> {
+  const raw = await dbStore.getRawEncryptedCredentials(userId, provider);
   if (!raw || raw.status !== 'connected' || !raw.encryptedCredentials) {
     return { hasRefreshToken: false };
   }
-  const decoded = decodeStoredCredential(raw.encryptedCredentials);
+  const decoded = decodeStoredCredential(userId, provider, raw.encryptedCredentials);
   return {
     hasRefreshToken: Boolean(decoded?.type === 'oauth2' && decoded.refreshToken),
   };
 }
 
 async function performOAuthRefresh(
+  userId: string,
   provider: ProviderId,
   fetchImpl: typeof fetch,
 ): Promise<TokenResolution> {
   const meta = PROVIDER_META[provider];
-  const raw = getRawEncryptedCredentials(provider);
+  const raw = await dbStore.getRawEncryptedCredentials(userId, provider);
   if (!raw || raw.status !== 'connected' || !raw.encryptedCredentials) {
     return {
       ok: false,
@@ -864,7 +897,7 @@ async function performOAuthRefresh(
     };
   }
 
-  const decoded = decodeStoredCredential(raw.encryptedCredentials);
+  const decoded = decodeStoredCredential(userId, provider, raw.encryptedCredentials);
   if (!decoded) {
     return {
       ok: false,
@@ -875,9 +908,9 @@ async function performOAuthRefresh(
 
   const refreshToken = decoded.type === 'oauth2' ? decoded.refreshToken : null;
   if (!refreshToken) {
-    markProviderExpired(provider);
-    await closeMcpSession(provider).catch(() => {});
-    logAudit({
+    await dbStore.markProviderExpired(userId, provider);
+    await closeMcpSession(userId, provider).catch(() => {});
+    await logAudit(userId, {
       provider,
       action: `${provider}.oauth.session_expired`,
       policyDecision: 'denied',
@@ -944,9 +977,9 @@ async function performOAuthRefresh(
         oauthErrorCode === 'unauthorized_client';
 
       if (terminal) {
-        markProviderExpired(provider);
-        await closeMcpSession(provider).catch(() => {});
-        logAudit({
+        await dbStore.markProviderExpired(userId, provider);
+        await closeMcpSession(userId, provider).catch(() => {});
+        await logAudit(userId, {
           provider,
           action: `${provider}.oauth.refresh_rejected`,
           policyDecision: 'denied',
@@ -987,7 +1020,7 @@ async function performOAuthRefresh(
       ? new Date(Date.now() + parsed.data.expires_in * 1000).toISOString()
       : null;
     const nextRefreshToken = parsed.data.refresh_token ?? refreshToken;
-    const existingConn = getProviderConnection(provider);
+    const existingConn = await dbStore.getProviderConnection(userId, provider);
     const nextAccountLabel =
       existingConn.accountLabel && existingConn.accountLabel !== 'Disconnected'
         ? existingConn.accountLabel
@@ -1005,10 +1038,17 @@ async function performOAuthRefresh(
         mobileMasked: decoded.mobileMasked ?? null,
         obtainedAt: new Date().toISOString(),
       }),
+      sessionKey(userId, provider),
     );
 
-    storeProviderEncryptedCredentials(provider, encrypted, nextAccountLabel, nextExpiresAt);
-    logAudit({
+    await dbStore.storeProviderEncryptedCredentials(
+      userId,
+      provider,
+      encrypted,
+      nextAccountLabel,
+      nextExpiresAt,
+    );
+    await logAudit(userId, {
       provider,
       action: `${provider}.oauth.token_refreshed`,
       policyDecision: 'info',
@@ -1028,15 +1068,16 @@ async function performOAuthRefresh(
 }
 
 /**
- * Loads a valid bearer token, transparently refreshing via single-flight `refresh_token`
- * rotation when nearing expiry (within 5 minutes), already expired, or forced after a 401.
+ * Loads a valid bearer token, transparently refreshing via distributed single-flight
+ * `refresh_token` rotation when nearing expiry, already expired, or forced after 401.
  */
 export async function ensureFreshBearerToken(
+  userId: string,
   provider: ProviderId,
   options?: { force?: boolean; skewMs?: number; fetchImpl?: typeof fetch },
 ): Promise<TokenResolution> {
   const meta = PROVIDER_META[provider];
-  const raw = getRawEncryptedCredentials(provider);
+  const raw = await dbStore.getRawEncryptedCredentials(userId, provider);
   if (!raw || raw.status !== 'connected' || !raw.encryptedCredentials) {
     return {
       ok: false,
@@ -1048,7 +1089,7 @@ export async function ensureFreshBearerToken(
     };
   }
 
-  const decoded = decodeStoredCredential(raw.encryptedCredentials);
+  const decoded = decodeStoredCredential(userId, provider, raw.encryptedCredentials);
   if (!decoded) {
     return {
       ok: false,
@@ -1074,23 +1115,66 @@ export async function ensureFreshBearerToken(
   const shouldRefresh = Boolean(options?.force) || isExpired || (needsProactiveRefresh && Boolean(decoded.refreshToken));
 
   if (!shouldRefresh && currentToken) {
+    if (needsVaultReencrypt(raw.encryptedCredentials)) {
+      const upgraded = encryptSecret(JSON.stringify(decoded), sessionKey(userId, provider));
+      const conn = await dbStore.getProviderConnection(userId, provider);
+      await dbStore.storeProviderEncryptedCredentials(
+        userId,
+        provider,
+        upgraded,
+        conn.accountLabel ?? 'OAuth connected',
+        raw.expiresAt,
+      );
+    }
     return { ok: true, token: currentToken, refreshed: false };
   }
 
-  // Deduplicate concurrent refresh calls per provider to avoid invalidating rotated refresh tokens.
-  const inflight = refreshLocks.get(provider);
+  const lockKey = sessionKey(userId, provider);
+  const inflight = refreshLocks.get(lockKey);
   if (inflight) {
     return inflight;
   }
 
   const fetchImpl = options?.fetchImpl ?? fetch;
-  const refreshPromise = performOAuthRefresh(provider, fetchImpl).finally(() => {
-    refreshLocks.delete(provider);
+  const refreshPromise = (async (): Promise<TokenResolution> => {
+    const lockHandle = await dbStore.acquireRefreshLock(userId, provider, 15_000);
+    if (!lockHandle) {
+      // Another replica is refreshing this user's token; wait briefly and read updated token.
+      for (let i = 0; i < 6; i += 1) {
+        await sleep(300);
+        const latest = await dbStore.getRawEncryptedCredentials(userId, provider);
+        if (latest && latest.status === 'connected' && latest.encryptedCredentials) {
+          const latestExp = latest.expiresAt ? Date.parse(latest.expiresAt) : null;
+          if (!latestExp || latestExp - Date.now() > skewMs) {
+            const latestDecoded = decodeStoredCredential(userId, provider, latest.encryptedCredentials);
+            if (latestDecoded?.type === 'oauth2' && latestDecoded.accessToken) {
+              return { ok: true, token: latestDecoded.accessToken, refreshed: true };
+            }
+          }
+        }
+      }
+      if (!isExpired && !options?.force && currentToken) {
+        return { ok: true, token: currentToken, refreshed: false };
+      }
+      return {
+        ok: false,
+        reauthRequired: false,
+        reason: `${meta.name} token refresh in progress on another worker; please retry.`,
+      };
+    }
+
+    try {
+      return await performOAuthRefresh(userId, provider, fetchImpl);
+    } finally {
+      await dbStore.releaseRefreshLock(userId, provider, lockHandle).catch(() => {});
+    }
+  })().finally(() => {
+    refreshLocks.delete(lockKey);
   });
-  refreshLocks.set(provider, refreshPromise);
+
+  refreshLocks.set(lockKey, refreshPromise);
   const refreshed = await refreshPromise;
 
-  // On transient refresh error during proactive window (token not yet expired), keep using current token.
   if (!refreshed.ok && !refreshed.reauthRequired && !isExpired && !options?.force && currentToken) {
     return { ok: true, token: currentToken, refreshed: false };
   }
@@ -1120,6 +1204,7 @@ export interface ZeptoLocationSyncResult {
 }
 
 interface ActiveMcpSession {
+  userId: string;
   provider: ProviderId;
   client: Client;
   transport: StreamableHTTPClientTransport;
@@ -1165,8 +1250,9 @@ const ZEPTO_ALL_CATEGORY_SEED: Array<{ cat: (typeof CATALOG_CATEGORIES)[number];
   { cat: 'Frozen & Non-Veg', query: 'frozen peas' },
 ];
 
-const activeSessions = new Map<ProviderId, ActiveMcpSession>();
-const sessionConnectLocks = new Map<ProviderId, Promise<ActiveMcpSession>>();
+const MAX_ACTIVE_SESSIONS = 200;
+const activeSessions = new Map<string, ActiveMcpSession>();
+const sessionConnectLocks = new Map<string, Promise<ActiveMcpSession>>();
 const liveOfferCache = new Map<string, { offer: ProductOffer; cachedAt: number }>();
 const liveCatalogCache = new Map<
   string,
@@ -1204,32 +1290,38 @@ export const ZEPTO_CATEGORY_QUERIES: Record<string, string[]> = {
   'frozen & non-veg': ['frozen peas', 'chicken', 'fish', 'nuggets', 'sweet corn'],
 };
 
-function cacheLiveOffer(offer: ProductOffer): void {
-  liveOfferCache.set(`${offer.provider}:${offer.externalSkuId}`, {
+function cacheLiveOffer(userId: string, offer: ProductOffer): void {
+  liveOfferCache.set(`${userId}:${offer.provider}:${offer.externalSkuId}`, {
     offer,
     cachedAt: Date.now(),
   });
 }
 
-export function getCachedLiveOffer(provider: ProviderId, externalSkuId: string): ProductOffer | null {
-  const entry = liveOfferCache.get(`${provider}:${externalSkuId}`);
+export function getCachedLiveOffer(
+  userId: string,
+  provider: ProviderId,
+  externalSkuId: string,
+): ProductOffer | null {
+  const key = `${userId}:${provider}:${externalSkuId}`;
+  const entry = liveOfferCache.get(key);
   if (!entry) return null;
   if (Date.now() - entry.cachedAt > LIVE_OFFER_CACHE_TTL_MS) {
-    liveOfferCache.delete(`${provider}:${externalSkuId}`);
+    liveOfferCache.delete(key);
     return null;
   }
   return entry.offer;
 }
 
-export async function closeMcpSession(provider: ProviderId): Promise<void> {
-  const existing = activeSessions.get(provider);
-  activeSessions.delete(provider);
-  sessionConnectLocks.delete(provider);
-  for (const key of Array.from(liveCatalogCache.keys())) {
-    if (key.startsWith(`${provider}:`)) liveCatalogCache.delete(key);
+export async function closeMcpSession(userId: string, provider: ProviderId): Promise<void> {
+  const key = sessionKey(userId, provider);
+  const existing = activeSessions.get(key);
+  activeSessions.delete(key);
+  sessionConnectLocks.delete(key);
+  for (const cacheKey of Array.from(liveCatalogCache.keys())) {
+    if (cacheKey.startsWith(`${key}:`)) liveCatalogCache.delete(cacheKey);
   }
-  for (const key of Array.from(liveOfferCache.keys())) {
-    if (key.startsWith(`${provider}:`)) liveOfferCache.delete(key);
+  for (const offerKey of Array.from(liveOfferCache.keys())) {
+    if (offerKey.startsWith(`${key}:`)) liveOfferCache.delete(offerKey);
   }
   if (existing) {
     await existing.client.close().catch(() => {});
@@ -1238,8 +1330,31 @@ export async function closeMcpSession(provider: ProviderId): Promise<void> {
 }
 
 export async function closeAllMcpSessions(): Promise<void> {
-  const providers = Array.from(activeSessions.keys());
-  await Promise.all(providers.map((p) => closeMcpSession(p)));
+  const entries = Array.from(activeSessions.values()).map((s) => ({
+    userId: s.userId,
+    provider: s.provider,
+  }));
+  await Promise.all(entries.map((e) => closeMcpSession(e.userId, e.provider)));
+}
+
+function evictOldestMcpSessionIfNeeded(): void {
+  if (activeSessions.size < MAX_ACTIVE_SESSIONS) return;
+  let oldestKey: string | null = null;
+  let oldestTime = Infinity;
+  for (const [k, s] of activeSessions.entries()) {
+    if (s.lastUsedAt < oldestTime) {
+      oldestTime = s.lastUsedAt;
+      oldestKey = k;
+    }
+  }
+  if (oldestKey) {
+    const victim = activeSessions.get(oldestKey);
+    activeSessions.delete(oldestKey);
+    if (victim) {
+      void victim.client.close().catch(() => {});
+      void victim.transport.close().catch(() => {});
+    }
+  }
 }
 
 function findTool(tools: DiscoveredTool[], patterns: RegExp[]): DiscoveredTool | undefined {
@@ -1734,9 +1849,10 @@ function buildFallbackSnapshot(
   };
 }
 
-export function clearLiveCatalogCache(provider: ProviderId = 'zepto'): void {
+export function clearLiveCatalogCache(userId: string, provider: ProviderId = 'zepto'): void {
+  const prefix = `${userId}:${provider}:`;
   for (const key of Array.from(liveCatalogCache.keys())) {
-    if (key.startsWith(`${provider}:`)) liveCatalogCache.delete(key);
+    if (key.startsWith(prefix)) liveCatalogCache.delete(key);
   }
 }
 
@@ -1755,7 +1871,7 @@ async function applyPreferredLocationToSession(
     };
   }
 
-  const userLoc = getDefaultLocation();
+  const userLoc = await dbStore.getDefaultLocation(session.userId);
   const saved = session.savedAddresses;
   const fallbackAddr = saved[0] ?? null;
 
@@ -1818,7 +1934,7 @@ async function applyPreferredLocationToSession(
     session.zeptoSavedPostalCode = matched.postalCode;
     session.pincodeMismatch = false;
     session.pincodeMessage = null;
-    clearLiveCatalogCache('zepto');
+    clearLiveCatalogCache(session.userId, 'zepto');
     return {
       status: 'matched',
       userPincode: userLoc.pincode,
@@ -1875,7 +1991,7 @@ async function applyPreferredLocationToSession(
           session.zeptoSavedPostalCode = fallbackAddr?.postalCode ?? null;
           session.pincodeMismatch = false;
           session.pincodeMessage = `Zepto store switched to your selected location (${userLoc.pincode}).`;
-          clearLiveCatalogCache('zepto');
+          clearLiveCatalogCache(session.userId, 'zepto');
           return {
             status: 'store_selected',
             userPincode: userLoc.pincode,
@@ -1900,7 +2016,7 @@ async function applyPreferredLocationToSession(
     ? `Your selected pincode (${userLoc.pincode}) does not match Zepto's saved address (${fallbackAddr.postalCode}). Your pincode takes precedence — add your GPS location or save a ${userLoc.pincode} address on Zepto to switch stores.`
     : `No saved Zepto address matches ${userLoc.pincode}. Add your GPS location or save this address on Zepto.`;
   session.pincodeMessage = mismatchMsg;
-  clearLiveCatalogCache('zepto');
+  clearLiveCatalogCache(session.userId, 'zepto');
 
   return {
     status: 'mismatch',
@@ -1912,11 +2028,13 @@ async function applyPreferredLocationToSession(
   };
 }
 
-export async function syncZeptoLocationPreference(): Promise<ZeptoLocationSyncResult> {
-  const conn = getProviderConnection('zepto');
+export async function syncZeptoLocationPreference(
+  userId: string,
+): Promise<ZeptoLocationSyncResult> {
+  const conn = await dbStore.getProviderConnection(userId, 'zepto');
   if (conn.status !== 'connected' || !conn.hasStoredCredentials) {
-    clearLiveCatalogCache('zepto');
-    const userLoc = getDefaultLocation();
+    clearLiveCatalogCache(userId, 'zepto');
+    const userLoc = await dbStore.getDefaultLocation(userId);
     return {
       status: 'not_connected',
       userPincode: userLoc?.pincode ?? null,
@@ -1927,13 +2045,13 @@ export async function syncZeptoLocationPreference(): Promise<ZeptoLocationSyncRe
     };
   }
   try {
-    return await runWithPersistentSession('zepto', (session) =>
+    return await runWithPersistentSession(userId, 'zepto', (session) =>
       applyPreferredLocationToSession(session, MCP_OP_TIMEOUT_MS),
     );
   } catch (err) {
     return {
       status: 'error',
-      userPincode: getDefaultLocation()?.pincode ?? null,
+      userPincode: (await dbStore.getDefaultLocation(userId))?.pincode ?? null,
       zeptoSavedPostalCode: null,
       zeptoAddressLabel: null,
       pincodeMismatch: false,
@@ -1943,19 +2061,21 @@ export async function syncZeptoLocationPreference(): Promise<ZeptoLocationSyncRe
 }
 
 async function getOrCreateMcpSession(
+  userId: string,
   provider: ProviderId,
   timeoutMs = MCP_OP_TIMEOUT_MS,
 ): Promise<ActiveMcpSession> {
-  const existing = activeSessions.get(provider);
+  const key = sessionKey(userId, provider);
+  const existing = activeSessions.get(key);
   if (existing && Date.now() - existing.lastUsedAt < SESSION_IDLE_MS) {
     existing.lastUsedAt = Date.now();
     return existing;
   }
   if (existing) {
-    await closeMcpSession(provider);
+    await closeMcpSession(userId, provider);
   }
 
-  const inflight = sessionConnectLocks.get(provider);
+  const inflight = sessionConnectLocks.get(key);
   if (inflight) return inflight;
 
   const connectPromise = (async (): Promise<ActiveMcpSession> => {
@@ -1964,7 +2084,7 @@ async function getOrCreateMcpSession(
       throw new Error(`${PROVIDER_META[provider].name} does not expose an official MCP endpoint.`);
     }
 
-    const tokenResult = await ensureFreshBearerToken(provider);
+    const tokenResult = await ensureFreshBearerToken(userId, provider);
     if (!tokenResult.ok) {
       if (tokenResult.reauthRequired) {
         throw new ReauthRequiredError(provider, tokenResult.reason);
@@ -1994,6 +2114,7 @@ async function getOrCreateMcpSession(
       }));
 
       const session: ActiveMcpSession = {
+        userId,
         provider,
         client,
         transport,
@@ -2075,7 +2196,7 @@ async function getOrCreateMcpSession(
                   inferCategoryFromQuery(nameHint, BUY_AGAIN_CATEGORY),
                 );
                 if (!offer) continue;
-                cacheLiveOffer(offer);
+                cacheLiveOffer(session.userId, offer);
                 parsedPast.push({
                   canonicalGroupId: offer.canonicalGroupId,
                   name: offer.name,
@@ -2104,18 +2225,19 @@ async function getOrCreateMcpSession(
         }
       }
 
-      activeSessions.set(provider, session);
+      evictOldestMcpSessionIfNeeded();
+      activeSessions.set(key, session);
       return session;
     } catch (err) {
       await client.close().catch(() => {});
       await transport.close().catch(() => {});
       throw err;
     } finally {
-      sessionConnectLocks.delete(provider);
+      sessionConnectLocks.delete(key);
     }
   })();
 
-  sessionConnectLocks.set(provider, connectPromise);
+  sessionConnectLocks.set(key, connectPromise);
   return connectPromise;
 }
 
@@ -2134,11 +2256,12 @@ function shouldRetrySessionError(err: unknown): boolean {
  * token once on 401/unauthorized or reconnecting once if the remote HTTP session closed.
  */
 async function runWithPersistentSession<T>(
+  userId: string,
   provider: ProviderId,
   operation: (session: ActiveMcpSession) => Promise<T>,
   timeoutMs = MCP_OP_TIMEOUT_MS,
 ): Promise<T> {
-  const session = await getOrCreateMcpSession(provider, timeoutMs);
+  const session = await getOrCreateMcpSession(userId, provider, timeoutMs);
   try {
     const result = await operation(session);
     session.lastUsedAt = Date.now();
@@ -2147,23 +2270,23 @@ async function runWithPersistentSession<T>(
     if (err instanceof ReauthRequiredError) throw err;
 
     if (isAuthUnauthorizedError(err)) {
-      const refreshed = await ensureFreshBearerToken(provider, { force: true });
+      const refreshed = await ensureFreshBearerToken(userId, provider, { force: true });
       if (!refreshed.ok) {
         if (refreshed.reauthRequired) {
           throw new ReauthRequiredError(provider, refreshed.reason);
         }
         throw err;
       }
-      await closeMcpSession(provider);
-      const freshSession = await getOrCreateMcpSession(provider, timeoutMs);
+      await closeMcpSession(userId, provider);
+      const freshSession = await getOrCreateMcpSession(userId, provider, timeoutMs);
       const result = await operation(freshSession);
       freshSession.lastUsedAt = Date.now();
       return result;
     }
 
     if (!shouldRetrySessionError(err)) throw err;
-    await closeMcpSession(provider);
-    const freshSession = await getOrCreateMcpSession(provider, timeoutMs);
+    await closeMcpSession(userId, provider);
+    const freshSession = await getOrCreateMcpSession(userId, provider, timeoutMs);
     const result = await operation(freshSession);
     freshSession.lastUsedAt = Date.now();
     return result;
@@ -2345,7 +2468,7 @@ async function fetchCategoryBatch(
   for (const entry of collected) {
     const offer = normalizeZeptoProduct(entry.raw, fetchedAt, entry.category);
     if (!offer) continue;
-    cacheLiveOffer(offer);
+    cacheLiveOffer(session.userId, offer);
     groups.push({
       canonicalGroupId: offer.canonicalGroupId,
       name: offer.name,
@@ -2368,20 +2491,23 @@ async function fetchCategoryBatch(
  * plain-text `get_past_order_items` ("Buy Again"), deduplication by `productVariantId`,
  * and `pageNumber` pagination.
  */
-export async function searchLiveZeptoCatalog(params: {
-  q?: string;
-  category?: string;
-  page?: number;
-}): Promise<LiveCatalogResult> {
+export async function searchLiveZeptoCatalog(
+  userId: string,
+  params: {
+    q?: string;
+    category?: string;
+    page?: number;
+  },
+): Promise<LiveCatalogResult> {
   const q = params.q?.trim() ?? '';
   const categoryRaw = params.category?.trim() ?? '';
   const categoryKey = categoryRaw ? categoryRaw.toLowerCase() : 'all';
   const page = Number.isFinite(params.page) && (params.page ?? 0) >= 0
     ? Math.min(Math.floor(params.page ?? 0), MAX_CATALOG_PAGE)
     : 0;
-  const userLoc = getDefaultLocation();
+  const userLoc = await dbStore.getDefaultLocation(userId);
   const pincodeKey = userLoc?.pincode ?? 'none';
-  const cacheKey = `zepto:${pincodeKey}:${q.toLowerCase()}::${categoryKey}::p${page}`;
+  const cacheKey = `${userId}:zepto:${pincodeKey}:${q.toLowerCase()}::${categoryKey}::p${page}`;
 
   const cached = liveCatalogCache.get(cacheKey);
   if (cached && Date.now() - cached.fetchedAt < LIVE_CATALOG_CACHE_TTL_MS) {
@@ -2405,6 +2531,7 @@ export async function searchLiveZeptoCatalog(params: {
   const isBuyAgain = !q && categoryKey === BUY_AGAIN_CATEGORY.toLowerCase();
 
   const result = await runWithPersistentSession(
+    userId,
     'zepto',
     async (session) => {
       const fetchedAt = new Date().toISOString();
@@ -2513,6 +2640,22 @@ export async function searchLiveZeptoCatalog(params: {
       pincodeMismatch: result.pincodeMismatch,
       pincodeMessage: result.pincodeMessage,
     });
+
+    // Populate non-PII public pincode price snapshots for near-real guest browsing.
+    const snapshotPincode = result.postalCode ?? userLoc?.pincode;
+    if (snapshotPincode) {
+      const publicItems = result.groups.map((g) => ({
+        externalSkuId: g.bestOffer.externalSkuId,
+        name: g.name,
+        brand: g.brand,
+        packSize: g.packSize,
+        imageUrl: g.imageUrl,
+        category: g.category,
+        price: g.bestOffer.sellingPrice,
+        mrp: g.bestOffer.mrp,
+      }));
+      void dbStore.upsertPublicPriceSnapshots('zepto', snapshotPincode, publicItems).catch(() => {});
+    }
   }
 
   return result;
@@ -2520,11 +2663,11 @@ export async function searchLiveZeptoCatalog(params: {
 
 /**
  * Real Phase 4 MCP client adapter implementing `ProviderCartAdapter`.
- * Keeps a persistent Streamable HTTP session per provider so `transportSessionId`
- * remains stable across address selection, catalog search, `update_cart`, and `view_cart`.
+ * Keeps a persistent Streamable HTTP session per (userId, provider).
  */
 export class McpProviderCartAdapter implements ProviderCartAdapter {
   constructor(
+    public readonly userId: string,
     public readonly provider: ProviderId,
     private readonly timeoutMs: number = MCP_OP_TIMEOUT_MS,
   ) {}
@@ -2532,6 +2675,7 @@ export class McpProviderCartAdapter implements ProviderCartAdapter {
   async searchCatalog(query: string): Promise<Record<string, unknown> | null> {
     try {
       return await runWithPersistentSession(
+        this.userId,
         this.provider,
         async (session) => {
           const searchTool = findTool(session.tools, [
@@ -2559,7 +2703,7 @@ export class McpProviderCartAdapter implements ProviderCartAdapter {
         this.timeoutMs,
       );
     } catch (err) {
-      logAudit({
+      await logAudit(this.userId, {
         provider: this.provider,
         action: `${this.provider}.mcp.search_unavailable`,
         policyDecision: 'info',
@@ -2572,9 +2716,10 @@ export class McpProviderCartAdapter implements ProviderCartAdapter {
   }
 
   async fetchRemoteCart(draftItems: DraftCartItem[] = []): Promise<RemoteCartSnapshot | null> {
-    const cached = getRemoteCartSnapshot(this.provider);
+    const cached = await dbStore.getRemoteCartSnapshot(this.userId, this.provider);
     try {
       return await runWithPersistentSession(
+        this.userId,
         this.provider,
         async (session) => {
           const getCartTool = findTool(session.tools, [
@@ -2659,7 +2804,7 @@ export class McpProviderCartAdapter implements ProviderCartAdapter {
         this.timeoutMs,
       );
     } catch (err) {
-      logAudit({
+      await logAudit(this.userId, {
         provider: this.provider,
         action: `${this.provider}.mcp.fetch_cart_fallback`,
         policyDecision: 'info',
@@ -2678,6 +2823,7 @@ export class McpProviderCartAdapter implements ProviderCartAdapter {
     const meta = PROVIDER_META[this.provider];
     try {
       return await runWithPersistentSession(
+        this.userId,
         this.provider,
         async (session) => {
           const updateTool = findTool(session.tools, [
@@ -2698,7 +2844,7 @@ export class McpProviderCartAdapter implements ProviderCartAdapter {
           }
 
           if (this.provider === 'zepto') {
-            const deviceId = getOrCreateProviderDeviceId('zepto');
+            const deviceId = await dbStore.getOrCreateProviderDeviceId(this.userId, 'zepto');
             const payload = buildZeptoUpdateCartPayload({
               deviceId,
               draftItems,
@@ -2815,7 +2961,7 @@ export class McpProviderCartAdapter implements ProviderCartAdapter {
       const rawReason = err instanceof Error ? err.message : 'Remote MCP endpoint refused connection';
       const hint = 'Draft items were preserved — review the message above and retry.';
       const warning = `${meta.name} live MCP sync could not complete (${rawReason.slice(0, 220)}). ${hint}`;
-      logAudit({
+      await logAudit(this.userId, {
         provider: this.provider,
         action: `${this.provider}.mcp.sync_unavailable`,
         policyDecision: 'denied',
@@ -2922,8 +3068,8 @@ export function parseZeptoPaymentMethodsText(text: string): ZeptoPaymentMethodsR
   };
 }
 
-export async function getZeptoPaymentMethods(): Promise<ZeptoPaymentMethodsResponse> {
-  return runWithPersistentSession('zepto', async (session) => {
+export async function getZeptoPaymentMethods(userId: string): Promise<ZeptoPaymentMethodsResponse> {
+  return runWithPersistentSession(userId, 'zepto', async (session) => {
     const res = await withTimeout(
       session.client.callTool({ name: 'get_payment_methods', arguments: {} }),
       MCP_OP_TIMEOUT_MS,
@@ -2938,14 +3084,17 @@ export async function getZeptoPaymentMethods(): Promise<ZeptoPaymentMethodsRespo
  * Places a real Zepto order (`confirmOrder: true`).
  * Callers MUST pass the Sentinel `order_place` policy gate with explicit `userApproved: true`.
  */
-export async function placeZeptoOrder(params: {
-  paymentMethod: ZeptoPaymentMethodId;
-  userAddressId?: string;
-}): Promise<ZeptoOrderResult> {
+export async function placeZeptoOrder(
+  userId: string,
+  params: {
+    paymentMethod: ZeptoPaymentMethodId;
+    userAddressId?: string;
+  },
+): Promise<ZeptoOrderResult> {
   const toolName =
     params.paymentMethod === 'COD' ? 'create_order' : 'create_online_payment_order';
 
-  return runWithPersistentSession('zepto', async (session) => {
+  return runWithPersistentSession(userId, 'zepto', async (session) => {
     const args: Record<string, unknown> = {
       confirmOrder: true,
       riderTip: 0,
@@ -3007,8 +3156,11 @@ export async function placeZeptoOrder(params: {
   });
 }
 
-export async function checkZeptoPaymentStatus(orderId: string): Promise<ZeptoPaymentStatusResult> {
-  return runWithPersistentSession('zepto', async (session) => {
+export async function checkZeptoPaymentStatus(
+  userId: string,
+  orderId: string,
+): Promise<ZeptoPaymentStatusResult> {
+  return runWithPersistentSession(userId, 'zepto', async (session) => {
     const res = await withTimeout(
       session.client.callTool({
         name: 'check_payment_status',
@@ -3035,15 +3187,17 @@ export async function checkZeptoPaymentStatus(orderId: string): Promise<ZeptoPay
 
 // ---- Readiness Report (Zero secrets) ----
 
-export function getMcpReadiness(): Record<
-  ProviderId,
-  {
-    endpoint: string | null;
-    clientIdConfigured: boolean;
-    connectionStatus: 'connected' | 'disconnected' | 'expired';
-    hasStoredCredentials: boolean;
-    liveSyncCapable: boolean;
-  }
+export async function getMcpReadiness(userId?: string): Promise<
+  Record<
+    ProviderId,
+    {
+      endpoint: string | null;
+      clientIdConfigured: boolean;
+      connectionStatus: 'connected' | 'disconnected' | 'expired';
+      hasStoredCredentials: boolean;
+      liveSyncCapable: boolean;
+    }
+  >
 > {
   const providers: ProviderId[] = ['zepto', 'blinkit'];
   const result = {} as Record<
@@ -3058,14 +3212,14 @@ export function getMcpReadiness(): Record<
   >;
 
   for (const provider of providers) {
-    const conn = getProviderConnection(provider);
+    const conn = userId ? await dbStore.getProviderConnection(userId, provider) : null;
     result[provider] = {
       endpoint: getProviderMcpUrl(provider),
       clientIdConfigured: Boolean(getProviderClientId(provider)),
-      connectionStatus: conn.status,
-      hasStoredCredentials: conn.hasStoredCredentials,
+      connectionStatus: conn?.status ?? 'disconnected',
+      hasStoredCredentials: conn?.hasStoredCredentials ?? false,
       liveSyncCapable:
-        provider !== 'blinkit' && conn.status === 'connected' && conn.hasStoredCredentials,
+        provider !== 'blinkit' && Boolean(conn && conn.status === 'connected' && conn.hasStoredCredentials),
     };
   }
   return result;

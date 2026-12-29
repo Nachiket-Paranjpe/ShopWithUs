@@ -42,6 +42,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   const res = await fetch(path, {
     ...init,
+    credentials: 'include',
     headers,
   });
 
@@ -94,6 +95,7 @@ export interface CatalogQuery {
 
 export interface CatalogMeta {
   zeptoLive?: boolean;
+  priceSource?: 'live' | 'near_real' | 'reference';
   zeptoError?: string | null;
   page?: number;
   hasMore?: boolean;
@@ -379,7 +381,7 @@ export const api = {
 
   async startOAuth(
     provider: ProviderId,
-    mobileNumber?: string,
+    options?: string | { mobileNumber?: string; returnTo?: string },
   ): Promise<{
     mode: 'ready' | 'setup_required' | 'discovery_unavailable' | 'unsupported' | 'error';
     provider: ProviderId;
@@ -389,12 +391,21 @@ export const api = {
     mobileMasked?: string | null;
     callbackMode?: 'auto' | 'manual';
     callbackNote?: string | null;
+    returnTo?: string | null;
     instructions?: string | string[];
     error?: string;
   }> {
+    const payload =
+      typeof options === 'string'
+        ? options
+          ? { mobileNumber: options }
+          : undefined
+        : options;
     return request(`/api/connections/${encodeURIComponent(provider)}/auth/start`, {
       method: 'POST',
-      ...(mobileNumber ? { body: JSON.stringify({ mobileNumber }) } : {}),
+      ...(payload && (payload.mobileNumber || payload.returnTo)
+        ? { body: JSON.stringify(payload) }
+        : {}),
     });
   },
 
@@ -464,7 +475,7 @@ export interface SyncStreamHandlers {
  */
 export function streamSyncJob(jobId: string, handlers: SyncStreamHandlers): () => void {
   const url = `/api/cart/sync/${encodeURIComponent(jobId)}/stream`;
-  const source = new EventSource(url);
+  const source = new EventSource(url, { withCredentials: true });
   let closed = false;
 
   const safeClose = () => {

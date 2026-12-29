@@ -86,9 +86,11 @@ export function createRateLimiter(options: RateLimiterOptions): MiddlewareHandle
     const now = Date.now();
     cleanupStaleBuckets(now);
 
-    const ip = getClientIp(c);
+    const userId = (c as unknown as { get?: (k: string) => unknown }).get?.('userId');
+    const rateKey =
+      typeof userId === 'string' && userId ? `user:${userId}` : `ip:${getClientIp(c)}`;
     const cutoff = now - windowMs;
-    const existing = buckets.get(ip) ?? [];
+    const existing = buckets.get(rateKey) ?? [];
     const active = existing.filter((ts) => ts > cutoff);
 
     if (active.length >= maxRequests) {
@@ -107,7 +109,7 @@ export function createRateLimiter(options: RateLimiterOptions): MiddlewareHandle
     }
 
     active.push(now);
-    buckets.set(ip, active);
+    buckets.set(rateKey, active);
 
     c.header('X-RateLimit-Limit', String(maxRequests));
     c.header('X-RateLimit-Remaining', String(Math.max(0, maxRequests - active.length)));

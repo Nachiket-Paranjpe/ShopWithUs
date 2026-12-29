@@ -61,6 +61,9 @@ const RawEnvSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(3001),
   QUICKSYNC_VAULT_KEY: OptionalTrimmedStringSchema,
   QUICKSYNC_DB_PATH: OptionalTrimmedStringSchema,
+  COSMOS_ENDPOINT: z.string().url().optional(),
+  COSMOS_KEY: OptionalTrimmedStringSchema,
+  COSMOS_DATABASE: z.string().trim().min(1).default('shopwithus'),
   CORS_ORIGINS: OptionalTrimmedStringSchema,
   PUBLIC_BASE_URL: z.string().url().default('http://localhost:3001'),
   SERVE_STATIC: BooleanFlagSchema,
@@ -79,6 +82,9 @@ export interface AppConfig {
   port: number;
   vaultKeyConfigured: boolean;
   dbPath?: string;
+  cosmosEndpoint?: string;
+  cosmosKey?: string;
+  cosmosDatabase: string;
   corsOrigins: string[];
   publicBaseUrl: string;
   publicBaseOrigin: string;
@@ -162,6 +168,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     port: raw.PORT,
     vaultKeyConfigured: Boolean(raw.QUICKSYNC_VAULT_KEY),
     dbPath: raw.QUICKSYNC_DB_PATH,
+    cosmosEndpoint: raw.COSMOS_ENDPOINT,
+    cosmosKey: raw.COSMOS_KEY,
+    cosmosDatabase: raw.COSMOS_DATABASE,
     corsOrigins: Array.from(new Set(corsOrigins)),
     publicBaseUrl,
     publicBaseOrigin: publicUrl.origin,

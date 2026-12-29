@@ -8,6 +8,8 @@ import {
 process.env.QUICKSYNC_VAULT_KEY =
   'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
 
+const TEST_USER = 'user-oauth-test';
+
 interface MockRow {
   status: 'connected' | 'disconnected' | 'expired';
   accountLabel: string | null;
@@ -15,93 +17,110 @@ interface MockRow {
   expiresAt: string | null;
 }
 
-const mockStore = new Map<ProviderId, MockRow>();
+const mockStore = new Map<string, MockRow>();
+const mockLocks = new Set<string>();
 const mockAuditLogs: Array<{ action: string; policyDecision: string; summary: string }> = [];
 
+function keyOf(userId: string, provider: ProviderId): string {
+  return `${userId}:${provider}`;
+}
+
 vi.mock('./db.js', () => ({
-  getProviderConnection: (provider: ProviderId): ProviderConnection => {
-    const row = mockStore.get(provider) ?? {
-      status: 'disconnected',
-      accountLabel: null,
-      encryptedCredentials: null,
-      expiresAt: null,
-    };
-    return {
-      provider,
-      meta: PROVIDER_META[provider],
-      status: row.status,
-      accountLabel: row.accountLabel,
-      readPermission: 'allow',
-      cartWritePermission: 'ask',
-      hasStoredCredentials: Boolean(row.encryptedCredentials),
-      expiresAt: row.expiresAt,
-      updatedAt: new Date(0).toISOString(),
-    };
-  },
-  getRawEncryptedCredentials: (provider: ProviderId) => {
-    const row = mockStore.get(provider);
-    if (!row) return null;
-    return {
-      status: row.status,
-      encryptedCredentials: row.encryptedCredentials,
-      expiresAt: row.expiresAt,
-    };
-  },
-  storeProviderEncryptedCredentials: (
-    provider: ProviderId,
-    encryptedCredentials: string,
-    accountLabel: string,
-    expiresAt: string | null = null,
-  ): ProviderConnection => {
-    mockStore.set(provider, {
-      status: 'connected',
-      accountLabel,
-      encryptedCredentials,
-      expiresAt,
-    });
-    return {
-      provider,
-      meta: PROVIDER_META[provider],
-      status: 'connected',
-      accountLabel,
-      readPermission: 'allow',
-      cartWritePermission: 'ask',
-      hasStoredCredentials: true,
-      expiresAt,
-      updatedAt: new Date().toISOString(),
-    };
-  },
-  markProviderExpired: (provider: ProviderId): ProviderConnection => {
-    const prev = mockStore.get(provider);
-    const preserved =
-      prev?.accountLabel && prev.accountLabel !== 'Disconnected'
-        ? prev.accountLabel
-        : 'Session expired';
-    mockStore.set(provider, {
-      status: 'expired',
-      accountLabel: preserved,
-      encryptedCredentials: null,
-      expiresAt: null,
-    });
-    return {
-      provider,
-      meta: PROVIDER_META[provider],
-      status: 'expired',
-      accountLabel: preserved,
-      readPermission: 'allow',
-      cartWritePermission: 'ask',
-      hasStoredCredentials: false,
-      expiresAt: null,
-      updatedAt: new Date().toISOString(),
-    };
-  },
-  consumeOAuthSession: () => null,
-  saveOAuthSession: () => {},
-  getDefaultLocation: () => null,
-  getOrCreateProviderDeviceId: () => 'test-device-id',
-  getRemoteCartSnapshot: () => null,
-  insertAuditLog: (entry: { action: string; policyDecision: string; summary: string }) => {
-    mockAuditLogs.push(entry);
+  dbStore: {
+    getProviderConnection: async (userId: string, provider: ProviderId): Promise<ProviderConnection> => {
+      const row = mockStore.get(keyOf(userId, provider)) ?? {
+        status: 'disconnected',
+        accountLabel: null,
+        encryptedCredentials: null,
+        expiresAt: null,
+      };
+      return {
+        provider,
+        meta: PROVIDER_META[provider],
+        status: row.status,
+        accountLabel: row.accountLabel,
+        readPermission: 'allow',
+        cartWritePermission: 'ask',
+        hasStoredCredentials: Boolean(row.encryptedCredentials),
+        expiresAt: row.expiresAt,
+        updatedAt: new Date(0).toISOString(),
+      };
+    },
+    getRawEncryptedCredentials: async (userId: string, provider: ProviderId) => {
+      const row = mockStore.get(keyOf(userId, provider));
+      if (!row) return null;
+      return {
+        status: row.status,
+        encryptedCredentials: row.encryptedCredentials,
+        expiresAt: row.expiresAt,
+      };
+    },
+    storeProviderEncryptedCredentials: async (
+      userId: string,
+      provider: ProviderId,
+      encryptedCredentials: string,
+      accountLabel: string,
+      expiresAt: string | null = null,
+    ): Promise<ProviderConnection> => {
+      mockStore.set(keyOf(userId, provider), {
+        status: 'connected',
+        accountLabel,
+        encryptedCredentials,
+        expiresAt,
+      });
+      return {
+        provider,
+        meta: PROVIDER_META[provider],
+        status: 'connected',
+        accountLabel,
+        readPermission: 'allow',
+        cartWritePermission: 'ask',
+        hasStoredCredentials: true,
+        expiresAt,
+        updatedAt: new Date().toISOString(),
+      };
+    },
+    markProviderExpired: async (userId: string, provider: ProviderId): Promise<ProviderConnection> => {
+      const prev = mockStore.get(keyOf(userId, provider));
+      const preserved =
+        prev?.accountLabel && prev.accountLabel !== 'Disconnected'
+          ? prev.accountLabel
+          : 'Session expired';
+      mockStore.set(keyOf(userId, provider), {
+        status: 'expired',
+        accountLabel: preserved,
+        encryptedCredentials: null,
+        expiresAt: null,
+      });
+      return {
+        provider,
+        meta: PROVIDER_META[provider],
+        status: 'expired',
+        accountLabel: preserved,
+        readPermission: 'allow',
+        cartWritePermission: 'ask',
+        hasStoredCredentials: false,
+        expiresAt: null,
+        updatedAt: new Date().toISOString(),
+      };
+    },
+    acquireRefreshLock: async (userId: string, provider: ProviderId) => {
+      const k = keyOf(userId, provider);
+      if (mockLocks.has(k)) return null;
+      mockLocks.add(k);
+      return { token: 'mock-lock' };
+    },
+    releaseRefreshLock: async (userId: string, provider: ProviderId) => {
+      mockLocks.delete(keyOf(userId, provider));
+    },
+    consumeOAuthSession: async () => null,
+    saveOAuthSession: async () => {},
+    getDefaultLocation: async () => null,
+    getOrCreateProviderDeviceId: async () => 'test-device-id',
+    getRemoteCartSnapshot: async () => null,
+    insertAuditLog: async (_userId: string, entry: { action: string; policyDecision: string; summary: string }) => {
+      mockAuditLogs.push(entry);
+    },
   },
 }));
 
@@ -121,7 +140,7 @@ function seedZeptoOAuth(opts: {
   expiresInMs: number;
   accountLabel?: string;
 }) {
-  mockStore.set('zepto', {
+  mockStore.set(keyOf(TEST_USER, 'zepto'), {
     status: 'connected',
     accountLabel: opts.accountLabel ?? '+91 ••••••3210',
     encryptedCredentials: encryptSecret(
@@ -135,6 +154,7 @@ function seedZeptoOAuth(opts: {
         scope: 'tools:read dev.ucp.shopping.cart:manage',
         mobileMasked: '+91 ••••••3210',
       }),
+      `${TEST_USER}:zepto`,
     ),
     expiresAt: new Date(Date.now() + opts.expiresInMs).toISOString(),
   });
@@ -143,6 +163,7 @@ function seedZeptoOAuth(opts: {
 describe('OAuth token lifecycle & refresh rotation', () => {
   beforeEach(() => {
     mockStore.clear();
+    mockLocks.clear();
     mockAuditLogs.length = 0;
   });
 
@@ -154,11 +175,11 @@ describe('OAuth token lifecycle & refresh rotation', () => {
     });
 
     const fetchMock = vi.fn();
-    const res = await ensureFreshBearerToken('zepto', { fetchImpl: fetchMock });
+    const res = await ensureFreshBearerToken(TEST_USER, 'zepto', { fetchImpl: fetchMock });
 
     expect(res).toEqual({ ok: true, token: 'valid-access-1', refreshed: false });
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(getConnectionTokenMeta('zepto')).toEqual({ hasRefreshToken: true });
+    expect(await getConnectionTokenMeta(TEST_USER, 'zepto')).toEqual({ hasRefreshToken: true });
   });
 
   it('proactively refreshes, rotates refresh_token, sends client_id, and preserves masked label', async () => {
@@ -166,7 +187,7 @@ describe('OAuth token lifecycle & refresh rotation', () => {
       accessToken: 'expiring-access',
       refreshToken: 'old-refresh',
       clientId: 'dcr-client-xyz',
-      expiresInMs: 60 * 1000, // inside default 5-min skew
+      expiresInMs: 60 * 1000,
     });
 
     const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
@@ -185,14 +206,14 @@ describe('OAuth token lifecycle & refresh rotation', () => {
       );
     });
 
-    const res = await ensureFreshBearerToken('zepto', { fetchImpl: fetchMock });
+    const res = await ensureFreshBearerToken(TEST_USER, 'zepto', { fetchImpl: fetchMock });
     expect(res).toEqual({ ok: true, token: 'new-access-2', refreshed: true });
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    const saved = mockStore.get('zepto')!;
+    const saved = mockStore.get(keyOf(TEST_USER, 'zepto'))!;
     expect(saved.status).toBe('connected');
     expect(saved.accountLabel).toBe('+91 ••••••3210');
-    const decoded = JSON.parse(decryptSecret(saved.encryptedCredentials!)) as {
+    const decoded = JSON.parse(decryptSecret(saved.encryptedCredentials!, `${TEST_USER}:zepto`)) as {
       accessToken: string;
       refreshToken: string;
       clientId: string;
@@ -225,9 +246,9 @@ describe('OAuth token lifecycle & refresh rotation', () => {
     });
 
     const [a, b, c] = await Promise.all([
-      ensureFreshBearerToken('zepto', { fetchImpl: fetchMock }),
-      ensureFreshBearerToken('zepto', { fetchImpl: fetchMock }),
-      ensureFreshBearerToken('zepto', { fetchImpl: fetchMock }),
+      ensureFreshBearerToken(TEST_USER, 'zepto', { fetchImpl: fetchMock }),
+      ensureFreshBearerToken(TEST_USER, 'zepto', { fetchImpl: fetchMock }),
+      ensureFreshBearerToken(TEST_USER, 'zepto', { fetchImpl: fetchMock }),
     ]);
 
     expect(callCount).toBe(1);
@@ -250,15 +271,15 @@ describe('OAuth token lifecycle & refresh rotation', () => {
       }),
     );
 
-    const res = await ensureFreshBearerToken('zepto', { fetchImpl: fetchMock });
+    const res = await ensureFreshBearerToken(TEST_USER, 'zepto', { fetchImpl: fetchMock });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.reauthRequired).toBe(true);
 
-    const row = mockStore.get('zepto')!;
+    const row = mockStore.get(keyOf(TEST_USER, 'zepto'))!;
     expect(row.status).toBe('expired');
     expect(row.encryptedCredentials).toBeNull();
     expect(row.accountLabel).toBe('+91 ••••••3210');
-    expect(getConnectionTokenMeta('zepto')).toEqual({ hasRefreshToken: false });
+    expect(await getConnectionTokenMeta(TEST_USER, 'zepto')).toEqual({ hasRefreshToken: false });
   });
 
   it('keeps using valid token when proactive refresh hits transient 503', async () => {
@@ -269,9 +290,9 @@ describe('OAuth token lifecycle & refresh rotation', () => {
     });
 
     const fetchMock = vi.fn(async () => new Response('Unavailable', { status: 503 }));
-    const res = await ensureFreshBearerToken('zepto', { fetchImpl: fetchMock });
+    const res = await ensureFreshBearerToken(TEST_USER, 'zepto', { fetchImpl: fetchMock });
     expect(res).toEqual({ ok: true, token: 'still-valid-token', refreshed: false });
-    expect(mockStore.get('zepto')?.status).toBe('connected');
+    expect(mockStore.get(keyOf(TEST_USER, 'zepto'))?.status).toBe('connected');
   });
 });
 

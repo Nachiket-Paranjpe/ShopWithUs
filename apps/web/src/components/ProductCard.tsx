@@ -222,6 +222,11 @@ export function ProductCard({
               {formatINR(offer.mrp)}
             </div>
           )}
+          {offer.priceSource && offer.priceSource !== 'live' && (
+            <div className="truncate text-[9.5px] font-semibold text-[#5B129B]">
+              Sign in to see the current price
+            </div>
+          )}
         </div>
 
         <AddStepper
