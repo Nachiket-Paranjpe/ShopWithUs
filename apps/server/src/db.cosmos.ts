@@ -356,8 +356,7 @@ export class CosmosDbStore implements DbStore {
     const { resources } = await this.userData.items
       .query<UserDataDoc>(
         {
-          query:
-            'SELECT * FROM c WHERE c.user_id = @userId AND c.type = @type ORDER BY c.is_default DESC, c.created_at ASC',
+          query: 'SELECT * FROM c WHERE c.user_id = @userId AND c.type = @type',
           parameters: [
             { name: '@userId', value: userId },
             { name: '@type', value: 'location' },
@@ -366,6 +365,11 @@ export class CosmosDbStore implements DbStore {
         { partitionKey: userId },
       )
       .fetchAll();
+    resources.sort((a, b) => {
+      const defDiff = Number(b.is_default ?? 0) - Number(a.is_default ?? 0);
+      if (defDiff !== 0) return defDiff;
+      return String(a.created_at ?? '').localeCompare(String(b.created_at ?? ''));
+    });
     return resources.map((doc) => this.mapLocation(doc));
   }
 
@@ -693,8 +697,8 @@ export class CosmosDbStore implements DbStore {
 
   async listDraftCartItems(userId: string, provider?: ProviderId): Promise<DraftCartItem[]> {
     const query = provider
-      ? 'SELECT * FROM c WHERE c.user_id = @userId AND c.type = @type AND c.provider = @provider ORDER BY c.updated_at ASC'
-      : 'SELECT * FROM c WHERE c.user_id = @userId AND c.type = @type ORDER BY c.updated_at ASC';
+      ? 'SELECT * FROM c WHERE c.user_id = @userId AND c.type = @type AND c.provider = @provider'
+      : 'SELECT * FROM c WHERE c.user_id = @userId AND c.type = @type';
     const parameters = [
       { name: '@userId', value: userId },
       { name: '@type', value: 'draft_cart_item' },
@@ -703,6 +707,7 @@ export class CosmosDbStore implements DbStore {
     const { resources } = await this.userData.items
       .query<UserDataDoc>({ query, parameters }, { partitionKey: userId })
       .fetchAll();
+    resources.sort((a, b) => String(a.updated_at ?? '').localeCompare(String(b.updated_at ?? '')));
     return resources.map((doc) => ({
       id: doc.id,
       provider: doc.provider as ProviderId,
@@ -925,10 +930,8 @@ export class CosmosDbStore implements DbStore {
     const { resources } = await this.userData.items
       .query<UserDataDoc>(
         {
-          query:
-            'SELECT TOP @limit * FROM c WHERE c.user_id = @userId AND c.type = @type ORDER BY c.createdAt DESC',
+          query: 'SELECT * FROM c WHERE c.user_id = @userId AND c.type = @type',
           parameters: [
-            { name: '@limit', value: safeLimit },
             { name: '@userId', value: userId },
             { name: '@type', value: 'audit_log' },
           ],
@@ -936,7 +939,8 @@ export class CosmosDbStore implements DbStore {
         { partitionKey: userId },
       )
       .fetchAll();
-    return resources.map((doc) => ({
+    resources.sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')));
+    return resources.slice(0, safeLimit).map((doc) => ({
       id: doc.id,
       provider: doc.provider as ProviderId | 'system',
       action: String(doc.action),
