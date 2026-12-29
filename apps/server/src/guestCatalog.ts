@@ -441,6 +441,10 @@ const CATEGORY_CATALOG_SEEDS: Record<(typeof CATALOG_CATEGORIES)[number], Compac
   ],
 };
 
+export function getGuestSeedBySku(externalSkuId: string): ReferenceSeed | null {
+  return REFERENCE_SEEDS.find((s) => s.sku === externalSkuId) ?? null;
+}
+
 const REFERENCE_SEEDS: ReferenceSeed[] = CATALOG_CATEGORIES.flatMap((category) =>
   CATEGORY_CATALOG_SEEDS[category].map(([sku, name, brand, packSize, price, mrp, imageUrl]) => ({
     sku,
@@ -450,7 +454,7 @@ const REFERENCE_SEEDS: ReferenceSeed[] = CATALOG_CATEGORIES.flatMap((category) =
     packSize,
     price,
     mrp,
-    imageUrl: imageUrl ?? CAT_IMG[category],
+    imageUrl: imageUrl ?? `/sku-art/${encodeURIComponent(sku)}.svg`,
   })),
 );
 

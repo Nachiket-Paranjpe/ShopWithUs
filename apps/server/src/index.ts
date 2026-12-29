@@ -32,7 +32,8 @@ import {
 } from './authSession.js';
 import { config } from './config.js';
 import { dbStore, getDatabasePath } from './db.js';
-import { buildGuestCatalog, findGuestCatalogOffer } from './guestCatalog.js';
+import { buildGuestCatalog, findGuestCatalogOffer, getGuestSeedBySku } from './guestCatalog.js';
+import { renderSkuArtSvg } from './skuArt.js';
 import { forwardGeocode, getActiveGeocoderProvider, reverseGeocode } from './geocoder.js';
 import {
   closeAllMcpSessions,
@@ -155,6 +156,20 @@ function parseProviderParam(raw: string | undefined): ProviderId | null {
 }
 
 const VALID_SORTS = new Set<CatalogSort>(['relevance', 'lowest_price', 'unit_price', 'fastest_eta', 'discount']);
+
+app.get('/sku-art/:file', (c) => {
+  const file = c.req.param('file') ?? '';
+  const sku = file.endsWith('.svg') ? file.slice(0, -4) : file;
+  const seed = getGuestSeedBySku(sku);
+  if (!seed) {
+    return c.text('Not found', 404);
+  }
+  const svg = renderSkuArtSvg(seed);
+  return c.body(svg, 200, {
+    'Content-Type': 'image/svg+xml; charset=utf-8',
+    'Cache-Control': 'public, max-age=86400',
+  });
+});
 
 // ---- Health & Local SVG Assets ----
 
