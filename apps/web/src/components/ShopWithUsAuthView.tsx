@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { ArrowLeft, Loader2 } from 'lucide-react';
+import { ArrowLeft, Check, Copy, ExternalLink, Loader2, ShieldCheck } from 'lucide-react';
 import { AUTH_REGEX, type AuthMode, type AuthUser } from '@quicksync/shared';
 import { api } from '../api';
 
@@ -38,8 +38,14 @@ export function ShopWithUsAuthView({
   initialScreen = 'signin',
   onAuthenticated,
 }: ShopWithUsAuthViewProps) {
-  const [screen, setScreen] = useState<'signup' | 'signin' | 'otp' | '2fa' | 'forgot' | 'reset'>(initialScreen);
+  const [screen, setScreen] = useState<'signup' | 'signin' | 'otp' | '2fa' | '2fa-setup' | 'forgot' | 'reset'>(initialScreen);
   const [authMode, setAuthMode] = useState<AuthMode>('password');
+  const [optIn2fa, setOptIn2fa] = useState(false);
+  const [setupUser, setSetupUser] = useState<AuthUser | null>(null);
+  const [setup2faData, setSetup2faData] = useState<{ secret: string; otpauthUri: string } | null>(null);
+  const [setup2faCode, setSetup2faCode] = useState('');
+  const [setupRecoveryCodes, setSetupRecoveryCodes] = useState<string[] | null>(null);
+  const [copiedSecret, setCopiedSecret] = useState(false);
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -160,6 +166,15 @@ export function ShopWithUsAuthView({
           return;
         }
         if (res.user) {
+          if (optIn2fa && !res.user.twoFactorEnabled) {
+            const setup = await api.setup2fa();
+            setSetupUser(res.user);
+            setSetup2faData({ secret: setup.secret, otpauthUri: setup.otpauthUri });
+            setSetup2faCode('');
+            setSetupRecoveryCodes(null);
+            setScreen('2fa-setup');
+            return;
+          }
           onAuthenticated(res.user);
         }
       }
@@ -239,6 +254,26 @@ export function ShopWithUsAuthView({
     setOtpDigits(next);
     if (digits && idx < 5) {
       digitRefs.current[idx + 1]?.focus();
+    }
+  }
+
+  async function handleEnable2faInSignin(e: FormEvent) {
+    e.preventDefault();
+    if (!AUTH_REGEX.otpCode.test(setup2faCode.trim())) {
+      setError('Enter the 6-digit code from your authenticator app.');
+      return;
+    }
+    setError(null);
+    setSubmitting(true);
+    try {
+      const res = await api.enable2fa(setup2faCode.trim());
+      setSetupUser(res.user);
+      setSetupRecoveryCodes(res.recoveryCodes);
+      setSetup2faCode('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Incorrect authenticator code. Please try again.');
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -343,6 +378,10 @@ export function ShopWithUsAuthView({
     }
     if (screen === 'reset') {
       void handleResetSubmit(e);
+      return;
+    }
+    if (screen === '2fa-setup') {
+      void handleEnable2faInSignin(e);
       return;
     }
     if (screen === '2fa') {
@@ -575,6 +614,110 @@ export function ShopWithUsAuthView({
                     Save New Password
                   </button>
                 </form>
+              </>
+            ) : screen === '2fa-setup' && setup2faData && setupUser ? (
+              <>
+                <div className="mb-3 inline-flex items-center gap-2 rounded-full bg-teal-50 px-3 py-1 text-xs font-bold text-teal-800">
+                  <ShieldCheck className="h-4 w-4" />
+                  Optional Two-Factor Setup
+                </div>
+                <h2 className="text-xl font-extrabold tracking-tight text-zinc-900">
+                  {setupRecoveryCodes ? 'Save your recovery codes' : 'Set up Authenticator App'}
+                </h2>
+                <p className="mt-1 text-xs text-stone-500">
+                  {setupRecoveryCodes
+                    ? 'Two-factor authentication is now active. Store these one-time codes safely in case you lose access to your app.'
+                    : 'Copy this key into Google Authenticator, Microsoft Authenticator, or Authy, then enter the 6-digit code below.'}
+                </p>
+
+                {error && (
+                  <div className="mt-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-700">
+                    {error}
+                  </div>
+                )}
+
+                {setupRecoveryCodes ? (
+                  <div className="mt-5 space-y-4">
+                    <div className="grid grid-cols-2 gap-2 rounded-xl border border-teal-200 bg-teal-50 p-3.5 font-mono text-xs font-bold text-slate-900">
+                      {setupRecoveryCodes.map((code) => (
+                        <div key={code} className="rounded-lg border border-teal-200 bg-white px-2.5 py-1.5 text-center">
+                          {code}
+                        </div>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onAuthenticated(setupUser)}
+                      className="flex min-h-[48px] w-full items-center justify-center rounded-xl py-3 text-sm font-extrabold text-white shadow-sm transition hover:opacity-95"
+                      style={{ background: t.button }}
+                    >
+                      Continue to ShopWithUs
+                    </button>
+                  </div>
+                ) : (
+                  <form onSubmit={handleFormSubmit} noValidate className="mt-5 space-y-4">
+                    <div className="flex items-center gap-2 rounded-xl border border-stone-300 bg-stone-50 px-3.5 py-2.5">
+                      <code className="flex-1 truncate text-xs font-bold tracking-wider text-zinc-900">
+                        {setup2faData.secret}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(setup2faData.secret).then(() => {
+                            setCopiedSecret(true);
+                            window.setTimeout(() => setCopiedSecret(false), 2000);
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-xs font-bold text-zinc-700 shadow-sm hover:bg-stone-100"
+                      >
+                        {copiedSecret ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                        {copiedSecret ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                    <a
+                      href={setup2faData.otpauthUri}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-teal-300 bg-teal-50 px-3 py-2.5 text-xs font-bold text-teal-800 hover:bg-teal-100 sm:hidden"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      Open Authenticator App
+                    </a>
+                    <div>
+                      <label className="mb-1 block text-xs font-bold text-zinc-800">
+                        6-Digit Code from App <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        maxLength={6}
+                        autoFocus
+                        placeholder="123456"
+                        value={setup2faCode}
+                        onChange={(e) => {
+                          setError(null);
+                          setSetup2faCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                        }}
+                        className={`min-h-[48px] w-full rounded-xl border border-stone-300 bg-stone-50 px-3.5 py-3 text-center text-base font-extrabold tracking-[0.25em] text-zinc-900 outline-none ${t.focusBorder}`}
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl py-3 text-sm font-extrabold text-white shadow-sm transition hover:opacity-95 disabled:opacity-60"
+                      style={{ background: t.button }}
+                    >
+                      {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
+                      Confirm &amp; Enable
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onAuthenticated(setupUser)}
+                      className="w-full py-2 text-center text-xs font-bold text-stone-500 hover:text-zinc-800 hover:underline"
+                    >
+                      Skip for now
+                    </button>
+                  </form>
+                )}
               </>
             ) : screen === '2fa' ? (
               <>
@@ -912,6 +1055,31 @@ export function ShopWithUsAuthView({
                           <p className="mt-1 text-[11px] font-medium text-red-600">{fieldErrors.password}</p>
                         )}
                       </div>
+
+                      {screen === 'signin' && (
+                        <label
+                          className="flex cursor-pointer items-start gap-2.5 rounded-xl px-3 py-2.5 text-xs"
+                          style={{
+                            background: t.softBg,
+                            border: `1px solid ${t.softBorder}`,
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={optIn2fa}
+                            onChange={(e) => setOptIn2fa(e.target.checked)}
+                            className="mt-0.5 h-4 w-4 rounded accent-teal-700"
+                          />
+                          <span>
+                            <span className="block font-bold text-zinc-900">
+                              Enable Two-Factor Authentication (2FA)
+                            </span>
+                            <span className="block text-[11px] text-stone-600">
+                              Optional: set up an authenticator app right after signing in.
+                            </span>
+                          </span>
+                        </label>
+                      )}
 
                       {screen === 'signup' && (
                         <div>

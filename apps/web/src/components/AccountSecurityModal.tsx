@@ -123,7 +123,8 @@ export function AccountSecurityModal({
               {user.fullName}
             </h2>
             <p className="text-xs text-white/80">
-              +91 {user.mobile} · {isPasswordAccount ? 'Mobile + Password' : 'Mobile + OTP'}
+              {user.mobile.includes('@') ? user.mobile : `+91 ${user.mobile}`} ·{' '}
+              {isPasswordAccount ? 'Email + Password' : 'Email + OTP'}
             </p>
           </div>
           <button
@@ -285,7 +286,7 @@ export function AccountSecurityModal({
             </div>
           ) : (
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600">
-              Your account is already verified via <strong>Mobile + OTP</strong>.
+              Your account is already verified via <strong>Email + OTP</strong>.
             </div>
           )}
 
