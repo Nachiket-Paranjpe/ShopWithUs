@@ -155,6 +155,8 @@ export function getProviderMcpUrl(provider: ProviderId): string | null {
   switch (provider) {
     case 'zepto':
       return config.zeptoMcpUrl;
+    case 'instamart':
+      return config.instamartMcpUrl;
     case 'blinkit':
       return null;
   }
@@ -164,6 +166,8 @@ export function getProviderClientId(provider: ProviderId): string | undefined {
   switch (provider) {
     case 'zepto':
       return config.zeptoClientId;
+    case 'instamart':
+      return config.instamartClientId;
     case 'blinkit':
       return undefined;
   }
@@ -174,6 +178,9 @@ function getRedirectUri(provider: ProviderId): string {
     // Official Zepto MCP whitelisted loopback URIs: http://localhost/callback, http://127.0.0.1/callback, etc.
     return config.zeptoRedirectUri ?? 'http://localhost/callback';
   }
+  if (provider === 'instamart') {
+    return config.instamartRedirectUri ?? `${config.publicBaseUrl}/api/connections/instamart/auth/callback`;
+  }
   return `${config.publicBaseUrl}/api/connections/${provider}/auth/callback`;
 }
 
@@ -183,6 +190,8 @@ function getCheckoutUrl(provider: ProviderId): string {
       return 'https://blinkit.com/';
     case 'zepto':
       return 'https://www.zeptonow.com/';
+    case 'instamart':
+      return config.instamartCheckoutUrl;
   }
 }
 
@@ -423,8 +432,9 @@ export async function createOAuthStartSession(
     };
   }
 
-  // If no static client_id is configured, attempt RFC 7591 Dynamic Client Registration (supported by Zepto)
+  // If no static client_id is configured, attempt RFC 7591 Dynamic Client Registration
   let registeredDynamically = false;
+  let dcrError: string | undefined;
   if (!clientId && discovery.metadata.registration_endpoint) {
     const reg = await registerDynamicOAuthClient(
       discovery.metadata.registration_endpoint,
@@ -442,6 +452,7 @@ export async function createOAuthStartSession(
         details: { registrationEndpoint: discovery.metadata.registration_endpoint, redirectUri },
       });
     } else {
+      dcrError = reg.error;
       await logAudit(userId, {
         provider,
         action: `${provider}.oauth.dcr_failed`,
@@ -457,7 +468,7 @@ export async function createOAuthStartSession(
       action: `${provider}.oauth.setup_required`,
       policyDecision: 'info',
       summary: `${meta.name} OAuth start requested without ${envVarName} configured; returned setup instructions.`,
-      details: { mcpEndpoint, redirectUri },
+      details: { mcpEndpoint, redirectUri, dcrError: dcrError ?? null },
     });
     return {
       mode: 'setup_required',
@@ -467,11 +478,12 @@ export async function createOAuthStartSession(
       authorizationUrl: null,
       state: null,
       expiresAt: null,
+      ...(dcrError ? { error: dcrError } : {}),
       instructions: [
-        `Register an OAuth 2.1 PKCE client for ${meta.name} MCP (${mcpEndpoint}).`,
-        `Set redirect URI to: ${redirectUri}`,
-        `Add ${envVarName}=<your_client_id> to C:\\Antigravity projects\\ShopWithUs\\.env and restart the server.`,
-        'Re-trigger Connect to begin the PKCE authorization flow.',
+        ...(dcrError ? [`Dynamic client registration failed: ${dcrError}`] : []),
+        `Ensure redirect URI (${redirectUri}) is whitelisted with ${meta.name} MCP (${mcpEndpoint}), or register a static OAuth 2.1 PKCE client.`,
+        `If using a static client, set ${envVarName}=<your_client_id> in your server environment (.env) and restart the server.`,
+        'Re-trigger Sign In to begin the PKCE authorization flow.',
       ],
     };
   }
@@ -1445,12 +1457,26 @@ export function chunkQueries<T>(items: T[], size: number): T[][] {
 }
 
 export function dedupeProductGroups(groups: ProductGroup[]): ProductGroup[] {
-  const seen = new Set<string>();
+  const seenSkus = new Set<string>();
+  const seenNameInCat = new Set<string>();
+  const seenImageInCat = new Set<string>();
   const out: ProductGroup[] = [];
   for (const g of groups) {
-    const key = g.bestOffer?.externalSkuId ?? g.canonicalGroupId;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const skuKey = g.bestOffer?.externalSkuId ?? g.canonicalGroupId;
+    if (seenSkus.has(skuKey)) continue;
+
+    const catKey = (g.category ?? '').trim().toLowerCase();
+    const normName = (g.name ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const nameKey = normName ? `${catKey}::${normName}` : '';
+    if (nameKey && seenNameInCat.has(nameKey)) continue;
+
+    const normImg = (g.bestOffer?.imageUrl || g.imageUrl || '').trim();
+    const imgKey = normImg ? `${catKey}::${normImg}` : '';
+    if (imgKey && seenImageInCat.has(imgKey)) continue;
+
+    seenSkus.add(skuKey);
+    if (nameKey) seenNameInCat.add(nameKey);
+    if (imgKey) seenImageInCat.add(imgKey);
     out.push(g);
   }
   return out;
@@ -2889,23 +2915,50 @@ export class McpProviderCartAdapter implements ProviderCartAdapter {
             }
 
             if (parsedSnapshot) {
+              // Align snapshot grand total with Zepto's REAL authoritative order total from get_payment_methods
+              // so Review & Sync, Verified Snapshot, and Zepto Checkout always match to the exact paisa.
+              if (parsedSnapshot.items.length > 0) {
+                try {
+                  const pmRes = await withTimeout(
+                    session.client.callTool({ name: 'get_payment_methods', arguments: {} }),
+                    this.timeoutMs,
+                    'zepto get_payment_methods',
+                  );
+                  const pmParsed = parseZeptoPaymentMethodsText(extractRawText(pmRes));
+                  if (pmParsed.orderTotal !== null && Number.isFinite(pmParsed.orderTotal)) {
+                    const feeAndTaxTotal =
+                      Math.round((pmParsed.orderTotal - parsedSnapshot.bill.itemTotal) * 100) / 100;
+                    parsedSnapshot.bill = {
+                      ...parsedSnapshot.bill,
+                      deliveryFee: feeAndTaxTotal > 0 ? feeAndTaxTotal : 0,
+                      handlingFee: 0,
+                      smallCartFee: 0,
+                      gstEstimate: 0,
+                      grandTotal: pmParsed.orderTotal,
+                    };
+                  }
+                } catch {
+                  // Keep view_cart bill if get_payment_methods is temporarily unavailable.
+                }
+              }
+
               const sessionNote =
-                'Verified in your Zepto MCP account cart via view_cart(). Note: Zepto keeps MCP carts separate from the native mobile app cart — use Proceed to Zepto Checkout below to see Zepto’s real bill and complete checkout.';
+                'Your cart is synced with Zepto. Continue below to review the final bill and pay.';
               parsedSnapshot.warnings.push(sessionNote);
               if (parsedSnapshot.items.length === 0 && draftItems.length > 0) {
                 parsedSnapshot.warnings.unshift(
-                  'Zepto view_cart() returned 0 items after update_cart(). Retry syncing or inspect the MCP response.',
+                  'Zepto returned 0 items after updating your cart. Please retry checkout.',
                 );
                 return {
                   snapshot: parsedSnapshot,
                   hasConflict: true,
-                  summaryDetail: 'Zepto view_cart() returned 0 items after update_cart().',
+                  summaryDetail: 'Zepto returned 0 items after updating cart.',
                 };
               }
               return {
                 snapshot: parsedSnapshot,
                 hasConflict: false,
-                summaryDetail: `Verified ${parsedSnapshot.items.length} item${parsedSnapshot.items.length === 1 ? '' : 's'} in Zepto MCP cart (₹${parsedSnapshot.bill.grandTotal.toFixed(2)}).`,
+                summaryDetail: `Verified ${parsedSnapshot.items.length} item${parsedSnapshot.items.length === 1 ? '' : 's'} in Zepto cart (₹${parsedSnapshot.bill.grandTotal.toFixed(2)}).`,
               };
             }
 

@@ -47,11 +47,11 @@ type ModalStage =
   | 'error';
 
 const DEFAULT_STEPS: SyncStepEvent[] = [
-  { step: 1, totalSteps: 5, label: 'Fetching remote cart', status: 'running', timestamp: '' },
-  { step: 2, totalSteps: 5, label: 'Computing diff & checking stock caps', status: 'running', timestamp: '' },
-  { step: 3, totalSteps: 5, label: 'Applying approved updates', status: 'running', timestamp: '' },
-  { step: 4, totalSteps: 5, label: 'Re-fetching authoritative fees & GST', status: 'running', timestamp: '' },
-  { step: 5, totalSteps: 5, label: 'Verification complete', status: 'running', timestamp: '' },
+  { step: 1, totalSteps: 5, label: 'Checking your store cart', status: 'running', timestamp: '' },
+  { step: 2, totalSteps: 5, label: 'Checking latest prices & stock', status: 'running', timestamp: '' },
+  { step: 3, totalSteps: 5, label: 'Updating your items', status: 'running', timestamp: '' },
+  { step: 4, totalSteps: 5, label: 'Confirming final bill & fees', status: 'running', timestamp: '' },
+  { step: 5, totalSteps: 5, label: 'Ready for checkout', status: 'running', timestamp: '' },
 ];
 
 export function SyncApprovalModal({
@@ -245,6 +245,17 @@ export function SyncApprovalModal({
 
   const remoteSnapshot = job?.remoteCart ?? null;
   const displayBill: BillBreakdown = remoteSnapshot?.bill ?? group.bill;
+  const snapshotMatchesDraft =
+    Boolean(group.remoteCartSnapshot) &&
+    group.remoteCartSnapshot!.items.length === group.items.length &&
+    group.remoteCartSnapshot!.items.every((ri) =>
+      group.items.some((di) => di.externalSkuId === ri.externalSkuId && di.qty === ri.qty),
+    );
+  const authoritativeTotal =
+    paymentMethods?.orderTotal ??
+    remoteSnapshot?.bill.grandTotal ??
+    (snapshotMatchesDraft ? group.remoteCartSnapshot!.bill.grandTotal : null);
+  const checkoutTotal = authoritativeTotal ?? displayBill.grandTotal;
   const isLiveZeptoCart =
     group.provider === 'zepto' && remoteSnapshot?.sourceType === 'live_mcp';
 
@@ -373,10 +384,10 @@ export function SyncApprovalModal({
               style={{ color: theme.headerSubText }}
               className="mt-0.5 text-xs font-medium"
             >
-              {stage === 'confirm' && 'Review items & totals, then sync directly to your cart.'}
-              {stage === 'syncing' && 'Streaming live verification steps from server'}
+              {stage === 'confirm' && 'Review items & totals before continuing to checkout.'}
+              {stage === 'syncing' && 'Updating your cart with the latest prices and stock'}
               {stage === 'verified' &&
-                'Authoritative pre-checkout snapshot returned by server'}
+                'Your cart is updated with the latest prices from the store'}
               {stage === 'checkout_method' &&
                 'Choose payment method & place real Zepto order'}
               {stage === 'checkout_result' &&
@@ -420,9 +431,8 @@ export function SyncApprovalModal({
                 <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
                   <ListChecks className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
                   <p className="leading-relaxed">
-                    <strong>Blinkit Deep-Link Handoff:</strong> Blinkit does not expose a public
-                    write-cart API. Approving verifies stock caps and fees, then gives you an
-                    interactive checklist + direct links to finish checkout safely inside Blinkit.
+                    <strong>Shopping Checklist:</strong> Open each item below directly inside
+                    Blinkit to finish checkout.
                   </p>
                 </div>
               )}
@@ -457,7 +467,7 @@ export function SyncApprovalModal({
                 </ul>
               </div>
 
-              {/* Estimated Bill Summary */}
+              {/* Bill Summary — always aligned with the store's authoritative total */}
               <div className="rounded-xl border border-[#EBEBEB] bg-[#F8FAFC] p-3 text-xs">
                 <div className="space-y-1.5 text-[#4B5563]">
                   <div className="flex justify-between">
@@ -466,37 +476,26 @@ export function SyncApprovalModal({
                       {formatINR(group.bill.itemTotal)}
                     </span>
                   </div>
-                  <div className="flex justify-between">
-                    <span>Delivery fee</span>
-                    <span className="tabular-nums font-semibold text-[#181818]">
-                      {group.bill.deliveryFee === 0 ? 'FREE' : formatINR(group.bill.deliveryFee)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>Handling fee</span>
-                    <span className="tabular-nums font-semibold text-[#181818]">
-                      {formatINR(group.bill.handlingFee)}
-                    </span>
-                  </div>
-                  {group.bill.smallCartFee > 0 && (
+                  {authoritativeTotal !== null ? (
                     <div className="flex justify-between">
-                      <span>Small cart fee</span>
+                      <span>Delivery, handling &amp; taxes</span>
                       <span className="tabular-nums font-semibold text-[#181818]">
-                        {formatINR(group.bill.smallCartFee)}
+                        {formatINR(Math.max(0, authoritativeTotal - group.bill.itemTotal))}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="flex justify-between">
+                      <span>Delivery, handling &amp; taxes</span>
+                      <span className="font-medium text-[#5A626D]">
+                        Confirmed at checkout
                       </span>
                     </div>
                   )}
-                  <div className="flex justify-between">
-                    <span>GST estimate (on fees)</span>
-                    <span className="tabular-nums font-semibold text-[#181818]">
-                      {formatINR(group.bill.gstEstimate)}
-                    </span>
-                  </div>
                 </div>
                 <div className="mt-2.5 flex items-center justify-between border-t border-[#E2E8F0] pt-2.5 text-sm font-extrabold text-[#181818]">
-                  <span>Total To Pay</span>
+                  <span>{authoritativeTotal !== null ? 'Total To Pay' : 'Items Subtotal'}</span>
                   <span className="tabular-nums font-display text-base">
-                    {formatINR(group.bill.grandTotal)}
+                    {formatINR(authoritativeTotal ?? group.bill.itemTotal)}
                   </span>
                 </div>
               </div>
@@ -780,20 +779,34 @@ export function SyncApprovalModal({
 
               {paymentMethods && (
                 <>
-                  <div className="flex items-center justify-between rounded-xl border border-[#EBEBEB] bg-[#F8FAFC] px-3.5 py-3">
-                    <div>
-                      <p className="text-[11px] font-bold uppercase tracking-wider text-[#5A626D]">
-                        Zepto Authoritative Total
-                      </p>
-                      <p className="text-xs text-[#5A626D]">
-                        {paymentMethods.totalItems ?? remoteSnapshot?.items.length ?? 0} item(s) in MCP cart
-                      </p>
+                  <div className="rounded-xl border border-[#EBEBEB] bg-[#F8FAFC] px-3.5 py-3 text-xs">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-[#5A626D]">
+                          Total To Pay ({theme.shortLabel})
+                        </p>
+                        <p className="text-xs text-[#5A626D]">
+                          {paymentMethods.totalItems ?? remoteSnapshot?.items.length ?? 0} item(s) in live cart
+                        </p>
+                      </div>
+                      <span className="font-display tabular-nums text-xl font-extrabold text-[#181818]">
+                        {formatINR(checkoutTotal)}
+                      </span>
                     </div>
-                    <span className="font-display tabular-nums text-xl font-extrabold text-[#181818]">
-                      {paymentMethods.orderTotal !== null
-                        ? formatINR(paymentMethods.orderTotal)
-                        : formatINR(displayBill.grandTotal)}
-                    </span>
+                    <div className="mt-2.5 space-y-1 border-t border-[#E2E8F0] pt-2 text-[#4B5563]">
+                      <div className="flex justify-between">
+                        <span>Item total</span>
+                        <span className="tabular-nums font-semibold text-[#181818]">
+                          {formatINR(displayBill.itemTotal)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>Delivery, handling &amp; taxes</span>
+                        <span className="tabular-nums font-semibold text-[#181818]">
+                          {formatINR(Math.max(0, checkoutTotal - displayBill.itemTotal))}
+                        </span>
+                      </div>
+                    </div>
                   </div>
 
                   <div className="space-y-2.5">
@@ -841,7 +854,7 @@ export function SyncApprovalModal({
                     </div>
                   )}
                   <p className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] leading-relaxed text-amber-950">
-                    <strong>Real order notice:</strong> Clicking <strong>Place Real Order</strong>{' '}
+                    <strong>Real order notice:</strong> Clicking <strong>Pay Now</strong>{' '}
                     submits a live order directly on Zepto using your selected payment method.
                   </p>
                 </>
@@ -881,10 +894,8 @@ export function SyncApprovalModal({
 
               {orderResult.scopeReauthRequired && (
                 <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
-                  <strong>Extra OAuth scopes needed:</strong> Zepto rejected order creation with
-                  your current scopes. Re-authorize Zepto with{' '}
-                  <code>dev.ucp.shopping.order:manage</code> and{' '}
-                  <code>dev.ucp.shopping.checkout:manage</code> enabled.
+                  <strong>Extra permission needed:</strong> Please sign in again to Zepto and
+                  accept the permissions to place your order.
                 </div>
               )}
 
@@ -944,7 +955,7 @@ export function SyncApprovalModal({
                 Could not complete sync
               </h3>
               <p className="mx-auto max-w-sm rounded-xl bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800">
-                {errorMessage ?? 'Policy check or network error prevented this sync.'}
+                {errorMessage ?? 'Could not update your cart right now. Please try again.'}
               </p>
               <p className="text-xs text-[#5A626D]">
                 Inspect the <strong>Log</strong> tab for details.
@@ -991,7 +1002,7 @@ export function SyncApprovalModal({
 
           {stage === 'syncing' && (
             <p className="py-1.5 text-center text-xs font-semibold text-[#5A626D]">
-              Please keep this open while the server verifies your cart snapshot…
+              Please keep this open while we check the latest prices…
             </p>
           )}
 
@@ -1059,7 +1070,7 @@ export function SyncApprovalModal({
                     Placing order…
                   </>
                 ) : (
-                  `Place Real Order · ${formatINR(paymentMethods?.orderTotal ?? displayBill.grandTotal)}`
+                  `Pay Now · ${formatINR(checkoutTotal)}`
                 )}
               </button>
             </div>

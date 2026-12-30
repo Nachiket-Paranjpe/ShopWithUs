@@ -48,6 +48,21 @@ const CATEGORY_STYLES: Record<string, CategoryStyle> = {
   'Personal Care & Bath': { icon: ShowerHead, bg: '#F0F9FF', fg: '#0369A1' },
   'Baby Care': { icon: Baby, bg: '#FAF5FF', fg: '#7E22CE' },
   'Frozen & Non-Veg': { icon: Beef, bg: '#FEF2F2', fg: '#991B1B' },
+  // Instamart categories
+  'Fresh Produce & Herbs': { icon: Apple, bg: '#ECFDF3', fg: '#15803D' },
+  'Milk, Cheese & Bakery': { icon: Milk, bg: '#EFF6FF', fg: '#1D4ED8' },
+  'Grains, Pulses & Oils': { icon: Wheat, bg: '#FFF7ED', fg: '#C2410C' },
+  'Spices, Nuts & Seeds': { icon: Flame, bg: '#FEF2F2', fg: '#B91C1C' },
+  'Morning Cereals & Noodles': { icon: Soup, bg: '#FEFCE8', fg: '#A16207' },
+  'Chips, Namkeen & Popcorn': { icon: Cookie, bg: '#FFFBEB', fg: '#B45309' },
+  'Sodas, Energy & Fruit Drinks': { icon: CupSoda, bg: '#ECFEFF', fg: '#0E7490' },
+  'Gourmet Coffee & Teas': { icon: Coffee, bg: '#F5F3FF', fg: '#6D28D9' },
+  'Chocolates, Mithai & Ice Cream': { icon: CakeSlice, bg: '#FDF2F8', fg: '#BE185D' },
+  'Dips, Jams & Condiments': { icon: UtensilsCrossed, bg: '#FFF1F2', fg: '#BE123C' },
+  'Home Hygiene & Laundry': { icon: Sparkles, bg: '#F0FDFA', fg: '#0F766E' },
+  'Skin, Hair & Grooming': { icon: ShowerHead, bg: '#F0F9FF', fg: '#0369A1' },
+  'Mom, Baby & Diapers': { icon: Baby, bg: '#FAF5FF', fg: '#7E22CE' },
+  'Meats, Seafood & Frozen': { icon: Beef, bg: '#FEF2F2', fg: '#991B1B' },
 };
 
 interface CategoryGridProps {

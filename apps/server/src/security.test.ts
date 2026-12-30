@@ -26,6 +26,7 @@ const mockPermissions: Record<
   { readPermission: PermissionLevel; cartWritePermission: PermissionLevel }
 > = {
   zepto: { readPermission: 'allow', cartWritePermission: 'ask' },
+  instamart: { readPermission: 'allow', cartWritePermission: 'ask' },
   blinkit: { readPermission: 'allow', cartWritePermission: 'deny' },
 };
 

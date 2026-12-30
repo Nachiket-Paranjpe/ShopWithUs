@@ -1,5 +1,6 @@
 import type {
   AuditLogEntry,
+  AuthUser,
   ConnectApiKeyInput,
   CreateLocationInput,
   LocationItem,
@@ -142,8 +143,140 @@ export interface CartResponse {
 }
 
 export const api = {
-  async getLocations(): Promise<LocationItem[]> {
-    const data = await request<unknown>('/api/locations');
+  async getAuthMe(): Promise<{ authenticated: boolean; user: AuthUser | null }> {
+    return request<{ authenticated: boolean; user: AuthUser | null }>('/api/auth/me');
+  },
+
+  async signup(input: {
+    fullName: string;
+    email?: string;
+    mobile?: string;
+    password: string;
+    confirmPassword?: string;
+  }): Promise<{ authenticated: boolean; user: AuthUser }> {
+    return request<{ authenticated: boolean; user: AuthUser }>('/api/auth/signup', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+
+  async login(input: {
+    email?: string;
+    mobile?: string;
+    password: string;
+  }): Promise<{
+    authenticated: boolean;
+    requires2fa?: boolean;
+    pending2faToken?: string;
+    mobile?: string;
+    user?: AuthUser;
+  }> {
+    return request('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+
+  async setup2fa(): Promise<{ secret: string; otpauthUri: string; issuer: string }> {
+    return request('/api/auth/2fa/setup', { method: 'POST' });
+  },
+
+  async enable2fa(code: string): Promise<{ enabled: boolean; recoveryCodes: string[]; user: AuthUser }> {
+    return request('/api/auth/2fa/enable', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+  },
+
+  async verify2fa(
+    pending2faToken: string,
+    code: string,
+  ): Promise<{ authenticated: boolean; usedRecoveryCode?: boolean; user: AuthUser }> {
+    return request('/api/auth/2fa/verify', {
+      method: 'POST',
+      body: JSON.stringify({ pending2faToken, code }),
+    });
+  },
+
+  async disable2fa(password: string, code: string): Promise<{ enabled: boolean; user: AuthUser }> {
+    return request('/api/auth/2fa/disable', {
+      method: 'POST',
+      body: JSON.stringify({ password, code }),
+    });
+  },
+
+  async forgotPassword(identifier: string): Promise<{ sent: boolean; expiresInSeconds: number; devCode?: string }> {
+    const body = identifier.includes('@') ? { email: identifier } : { mobile: identifier };
+    return request('/api/auth/password/forgot', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+
+  async resetPassword(input: {
+    email?: string;
+    mobile?: string;
+    code: string;
+    newPassword: string;
+    confirmPassword: string;
+  }): Promise<{ ok: boolean }> {
+    return request('/api/auth/password/reset', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+
+  async sendOtp(input: {
+    mobile: string;
+    fullName?: string;
+    purpose: 'signup' | 'signin';
+  }): Promise<{ sent: boolean; expiresInSeconds: number; devCode?: string }> {
+    return request<{ sent: boolean; expiresInSeconds: number; devCode?: string }>(
+      '/api/auth/otp/send',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  },
+
+  async verifyOtp(input: {
+    mobile: string;
+    code: string;
+    fullName?: string;
+    purpose: 'signup' | 'signin';
+  }): Promise<{ authenticated: boolean; user: AuthUser }> {
+    return request<{ authenticated: boolean; user: AuthUser }>('/api/auth/otp/verify', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+
+  async sendEmailOtp(email: string): Promise<{ sent: boolean; expiresInSeconds: number; devCode?: string }> {
+    return request('/api/auth/email-otp/send', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    });
+  },
+
+  async verifyEmailOtp(
+    email: string,
+    code: string,
+    fullName?: string,
+  ): Promise<{ verified: boolean; authenticated: boolean; email: string; user: AuthUser }> {
+    return request('/api/auth/email-otp/verify', {
+      method: 'POST',
+      body: JSON.stringify({ email, code, fullName }),
+    });
+  },
+
+  async logout(): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+  },
+
+  async getLocations(provider?: ProviderId): Promise<LocationItem[]> {
+    const qs = provider ? `?provider=${encodeURIComponent(provider)}` : '';
+    const data = await request<unknown>(`/api/locations${qs}`);
     return unwrapArray<LocationItem>(data, ['locations', 'items', 'data']);
   },
 
@@ -175,9 +308,11 @@ export const api = {
 
   async setDefaultLocation(
     id: string,
+    provider?: ProviderId,
   ): Promise<{ location: LocationItem; zeptoSync?: ZeptoLocationSyncInfo | null }> {
+    const qs = provider ? `?provider=${encodeURIComponent(provider)}` : '';
     return request<{ location: LocationItem; zeptoSync?: ZeptoLocationSyncInfo | null }>(
-      `/api/locations/${encodeURIComponent(id)}/default`,
+      `/api/locations/${encodeURIComponent(id)}/default${qs}`,
       {
         method: 'PATCH',
       },

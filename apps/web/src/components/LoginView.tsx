@@ -10,7 +10,6 @@ import {
   Phone,
   RefreshCw,
   ShieldCheck,
-  Zap,
 } from 'lucide-react';
 import type { ProviderConnection, ProviderId } from '@quicksync/shared';
 import { formatRelativeTime } from '../lib/theme';
@@ -29,6 +28,7 @@ interface OAuthStartResponse {
 }
 
 interface LoginViewProps {
+  provider?: ProviderId;
   connection: ProviderConnection | null;
   isLoading: boolean;
   onBackToShop: () => void;
@@ -54,6 +54,7 @@ function isValidIndianMobile(digits: string): boolean {
 }
 
 export function LoginView({
+  provider = 'zepto',
   connection,
   isLoading,
   onBackToShop,
@@ -62,6 +63,8 @@ export function LoginView({
   onCheckConnected,
   onLogout,
 }: LoginViewProps) {
+  const isInstamart = provider === 'instamart';
+  const storeName = isInstamart ? 'Swiggy Instamart' : 'Zepto';
   const isConnected = connection?.status === 'connected';
   const isExpired = connection?.status === 'expired';
   const [showReconnectForm, setShowReconnectForm] = useState(false);
@@ -126,7 +129,7 @@ export function LoginView({
     setMobileError(null);
     setCallbackError(null);
 
-    if (!isValidIndianMobile(mobileDigits)) {
+    if (!isInstamart && !isValidIndianMobile(mobileDigits)) {
       setMobileError('Enter a valid 10-digit Indian mobile number (starting with 6–9).');
       return;
     }
@@ -191,7 +194,7 @@ export function LoginView({
   const expiryText = formatExpiry(connection?.expiresAt);
 
   return (
-    <div className="mx-auto max-w-[520px] space-y-4 px-3 py-4 sm:px-4">
+    <div className="mx-auto flex min-h-[calc(100vh-190px)] w-full max-w-[520px] flex-col justify-center space-y-4 px-3 py-6 sm:px-4">
       <button
         type="button"
         onClick={onBackToShop}
@@ -200,30 +203,6 @@ export function LoginView({
         <ArrowLeft className="h-4 w-4" aria-hidden="true" />
         Back to Shop
       </button>
-
-      {/* Hero Header Card */}
-      <div
-        style={{
-          background: 'linear-gradient(135deg, #2E0052 0%, #4B0C80 58%, #6D1BB5 100%)',
-        }}
-        className="overflow-hidden rounded-[18px] p-5 text-white shadow-[0_8px_24px_rgba(46,0,82,0.2)]"
-      >
-        <div className="flex items-center gap-3">
-          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-white/15 shadow-inner">
-            <Zap className="h-6 w-6 fill-current" aria-hidden="true" />
-          </div>
-          <div>
-            <h1 className="font-display text-[20px] font-extrabold leading-tight tracking-tight">
-              {isConnected && !showReconnectForm ? 'Your Zepto Account' : 'Sign in to ShopWithUs'}
-            </h1>
-            <p className="mt-0.5 text-xs font-medium text-white/80">
-              {isConnected && !showReconnectForm
-                ? 'Synced with Zepto MCP via OAuth 2.1'
-                : 'Login with your mobile number & Zepto OAuth OTP'}
-            </p>
-          </div>
-        </div>
-      </div>
 
       {isLoading && !connection ? (
         <div className="skeleton-shimmer h-56 rounded-[18px]" />
@@ -245,7 +224,7 @@ export function LoginView({
                       Connected
                     </div>
                     <div className="font-display text-[16px] font-extrabold text-[#1C1026]">
-                      {connection.accountLabel || 'Zepto OAuth Account'}
+                      {connection.accountLabel || 'Zepto Account'}
                     </div>
                   </div>
                 </div>
@@ -276,8 +255,7 @@ export function LoginView({
               <div className="flex items-start gap-2 rounded-xl bg-emerald-50/70 px-3 py-2.5 text-[11.5px] leading-snug text-emerald-900">
                 <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
                 <span>
-                  Your Zepto OAuth token is encrypted server-side with <code>AES-256-GCM</code> and
-                  never exposed to the browser.
+                  Your sign-in session is kept private and secure. You can sign out anytime.
                 </span>
               </div>
 
@@ -392,11 +370,8 @@ export function LoginView({
                     className="flex items-center gap-1.5 text-xs font-extrabold text-[#1C1026]"
                   >
                     <Phone className="h-3.5 w-3.5 text-[#F9105E]" aria-hidden="true" />
-                    Step 1: Enter your Indian mobile number
+                    Enter your mobile number
                   </label>
-                  <p className="mt-1 text-[11.5px] leading-snug text-[#605668]">
-                    Synced with your Zepto account via OAuth 2.1 (PKCE).
-                  </p>
                 </div>
 
                 <div className="flex items-stretch overflow-hidden rounded-xl border border-[#D8CCE8] bg-white focus-within:border-[#4B0C80] focus-within:ring-2 focus-within:ring-[#4B0C80]/20">
@@ -425,17 +400,13 @@ export function LoginView({
                 <button
                   type="submit"
                   disabled={startingOAuth}
-                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#F9105E] px-4 text-sm font-extrabold text-white shadow-sm transition hover:brightness-95 active:scale-[0.99] disabled:opacity-60"
+                  className={`inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl px-4 text-sm font-extrabold text-white shadow-sm transition hover:brightness-95 active:scale-[0.99] disabled:opacity-60 ${
+                    isInstamart ? 'bg-[#FC8019]' : 'bg-[#F9105E]'
+                  }`}
                 >
                   <ExternalLink className="h-4 w-4" aria-hidden="true" />
-                  {startingOAuth ? 'Starting Zepto OAuth…' : 'Continue with Zepto OTP'}
+                  {startingOAuth ? `Starting ${storeName} Sign In…` : `Sign In with ${storeName}`}
                 </button>
-
-                <p className="rounded-xl border border-[#EFE9F6] bg-[#FAF7FD] px-3 py-2 text-[11px] leading-relaxed text-[#5A4F66]">
-                  <strong>How Zepto OTP works:</strong> OTP verification happens securely on{' '}
-                  <code>auth.zepto.co.in</code> (opened in a new tab). Zepto may ask you to confirm
-                  your mobile number again on their sign-in screen.
-                </p>
               </form>
 
               {/* OAuth Start Feedback / Non-ready Errors */}

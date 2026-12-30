@@ -5,17 +5,27 @@ import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import {
+  AuthUser,
   CATALOG_CATEGORIES,
   clampQuantity,
   computeBill,
   ConnectApiKeyInputSchema,
   CreateLocationInputSchema,
+  ForgotPasswordInputSchema,
+  LoginInputSchema,
+  OtpSendInputSchema,
+  OtpVerifyInputSchema,
   PROVIDER_META,
   ProviderCartGroup,
   ProviderId,
   ProviderIdSchema,
+  ResetPasswordInputSchema,
   SetCartItemInputSchema,
+  SignupInputSchema,
   TriggerSyncInputSchema,
+  TwoFactorDisableInputSchema,
+  TwoFactorEnableInputSchema,
+  TwoFactorVerifyInputSchema,
   UpdateLocationInputSchema,
   UpdatePermissionsInputSchema,
   ZeptoCheckoutConfirmInputSchema,
@@ -56,9 +66,28 @@ import {
 import { checkPolicy, logAudit } from './policy.js';
 import { getStoreAdapter } from './providers/registry.js';
 import { startCartSyncJob, subscribeJob } from './syncEngine.js';
-import { encryptSecret, isVaultUsingEnvKey, maskSecret } from './vault.js';
+import {
+  generateOtpCode,
+  hashOtpCode,
+  hashPassword,
+  sendEmailOtp,
+  sendSmsOtp,
+  verifyOtpCode,
+  verifyPassword,
+} from './userAuth.js';
+import {
+  buildOtpAuthUri,
+  consumeRecoveryCode,
+  generateRecoveryCodes,
+  generateTotpSecret,
+  hashRecoveryCode,
+  signPending2faToken,
+  verifyPending2faToken,
+  verifyTotpCode,
+} from './totp.js';
+import { encryptSecret, decryptSecret, isVaultUsingEnvKey, maskSecret } from './vault.js';
 
-const PROVIDER_ORDER: ProviderId[] = ['zepto', 'blinkit'];
+const PROVIDER_ORDER: ProviderId[] = ['zepto', 'instamart', 'blinkit'];
 
 type CatalogSort = 'relevance' | 'lowest_price' | 'unit_price' | 'fastest_eta' | 'discount';
 
@@ -218,11 +247,831 @@ app.get('/api/ready', async (c) => {
   );
 });
 
+// ---- ShopWithUs Account Auth (Mobile + Password / Mobile + OTP) ----
+
+function toPublicAuthUser(u: {
+  id: string;
+  mobile: string;
+  fullName: string;
+  authMode: 'password' | 'otp';
+  mobileVerified: boolean;
+  twoFactorEnabled?: boolean;
+  totpEnabled?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}): AuthUser {
+  return {
+    id: u.id,
+    mobile: u.mobile,
+    fullName: u.fullName,
+    authMode: u.authMode,
+    mobileVerified: u.mobileVerified,
+    twoFactorEnabled: Boolean(u.totpEnabled ?? u.twoFactorEnabled ?? false),
+    createdAt: u.createdAt,
+    updatedAt: u.updatedAt,
+  };
+}
+
+app.get('/api/auth/me', async (c) => {
+  const userId = c.get('userId');
+  const user = await dbStore.getAppUserById(userId);
+  return c.json({
+    authenticated: Boolean(user),
+    user: user ? toPublicAuthUser(user) : null,
+  });
+});
+
+app.post('/api/auth/signup', async (c) => {
+  const guestUserId = c.get('userId');
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON payload' }, 400);
+  }
+  const parsed = SignupInputSchema.safeParse(body);
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0]?.message ?? 'Validation failed';
+    return c.json({ error: firstIssue, issues: parsed.error.flatten() }, 400);
+  }
+  const { fullName, password } = parsed.data;
+  const identifier = (parsed.data.email ?? parsed.data.mobile) as string;
+  const isEmail = identifier.includes('@');
+  const existing = await dbStore.getAppUserByMobile(identifier);
+  if (existing && existing.mobileVerified) {
+    return c.json(
+      {
+        error: isEmail
+          ? 'An account with this email address already exists. Please sign in.'
+          : 'An account with this mobile number already exists. Please sign in.',
+      },
+      409,
+    );
+  }
+
+  const passwordHash = await hashPassword(password);
+  const newUser = existing
+    ? ((await dbStore.updateAppUser(existing.id, {
+        fullName,
+        passwordHash,
+        authMode: 'password',
+      })) ?? existing)
+    : await dbStore.createAppUser({
+        id: guestUserId,
+        mobile: identifier,
+        fullName,
+        passwordHash,
+        authMode: 'password',
+        mobileVerified: false,
+      });
+  await rotateSessionCookie(c, dbStore, newUser.id, config.isProduction);
+  await logAudit(newUser.id, {
+    provider: 'system',
+    action: 'account.signup',
+    policyDecision: 'info',
+    summary: `Created ShopWithUs account for ${isEmail ? identifier : `+91${identifier}`}`,
+  });
+  return c.json({ authenticated: true, user: toPublicAuthUser(newUser) }, 201);
+});
+
+app.post('/api/auth/login', async (c) => {
+  const guestUserId = c.get('userId');
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON payload' }, 400);
+  }
+  const parsed = LoginInputSchema.safeParse(body);
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0]?.message ?? 'Validation failed';
+    return c.json({ error: firstIssue }, 400);
+  }
+  const { password } = parsed.data;
+  const identifier = (parsed.data.email ?? parsed.data.mobile) as string;
+  const isEmail = identifier.includes('@');
+  const displayId = isEmail ? identifier : `+91${identifier}`;
+  const user = await dbStore.getAppUserByMobile(identifier);
+  if (!user) {
+    return c.json(
+      { error: isEmail ? 'Invalid email address or password.' : 'Invalid mobile number or password.' },
+      401,
+    );
+  }
+  if (!user.passwordHash) {
+    return c.json(
+      { error: 'No password is set for this account yet. Sign in with Email + OTP or use Forgot password.' },
+      401,
+    );
+  }
+  const MAX_FAILED_LOGIN_ATTEMPTS = 4;
+  const LOCKOUT_DURATION_MS = 30 * 60 * 1000;
+
+  if (user.lockedUntil) {
+    const lockedUntilMs = Date.parse(user.lockedUntil);
+    if (Number.isFinite(lockedUntilMs) && lockedUntilMs > Date.now()) {
+      const remainingMins = Math.max(1, Math.ceil((lockedUntilMs - Date.now()) / 60_000));
+      return c.json(
+        {
+          code: 'ACCOUNT_LOCKED',
+          error: `Your account is locked for security after 4 failed attempts. Try again in ${remainingMins} minute${remainingMins === 1 ? '' : 's'} or click Forgot password.`,
+          lockedUntil: user.lockedUntil,
+        },
+        423,
+      );
+    }
+  }
+
+  const ok = await verifyPassword(password, user.passwordHash);
+  if (!ok) {
+    const prevAttempts =
+      user.lockedUntil && Date.parse(user.lockedUntil) <= Date.now()
+        ? 0
+        : user.failedLoginAttempts;
+    const nextAttempts = prevAttempts + 1;
+
+    if (nextAttempts >= MAX_FAILED_LOGIN_ATTEMPTS) {
+      const lockedUntil = new Date(Date.now() + LOCKOUT_DURATION_MS).toISOString();
+      await dbStore.updateAppUser(user.id, {
+        failedLoginAttempts: nextAttempts,
+        lockedUntil,
+      });
+      await logAudit(user.id, {
+        provider: 'system',
+        action: 'account.locked',
+        policyDecision: 'denied',
+        summary: `Locked account for 30 minutes after ${nextAttempts} failed password attempts (${displayId})`,
+      });
+      return c.json(
+        {
+          code: 'ACCOUNT_LOCKED',
+          error:
+            'Your account has been locked for 30 minutes after 4 failed sign-in attempts. Try again later or use Forgot password.',
+          lockedUntil,
+        },
+        423,
+      );
+    }
+
+    await dbStore.updateAppUser(user.id, {
+      failedLoginAttempts: nextAttempts,
+      lockedUntil: null,
+    });
+    const remaining = MAX_FAILED_LOGIN_ATTEMPTS - nextAttempts;
+    const message =
+      nextAttempts === 3
+        ? 'Invalid password. Please click "Forgot password?" to reset it — after the 4th failed attempt your account will be locked for 30 minutes.'
+        : `Invalid ${isEmail ? 'email address' : 'mobile number'} or password. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`;
+
+    return c.json(
+      {
+        error: message,
+        attemptsRemaining: remaining,
+        suggestForgotPassword: nextAttempts >= 3,
+      },
+      401,
+    );
+  }
+
+  if (user.failedLoginAttempts > 0 || user.lockedUntil) {
+    await dbStore.updateAppUser(user.id, {
+      failedLoginAttempts: 0,
+      lockedUntil: null,
+    });
+  }
+
+  if (user.totpEnabled && user.totpSecretEncrypted) {
+    const pending2faToken = signPending2faToken(user.id, user.mobile);
+    await logAudit(user.id, {
+      provider: 'system',
+      action: 'account.2fa_challenge',
+      policyDecision: 'prompted',
+      summary: `Prompted authenticator 2FA during sign-in (${displayId})`,
+    });
+    return c.json({
+      authenticated: false,
+      requires2fa: true,
+      pending2faToken,
+      mobile: identifier,
+    });
+  }
+
+  await dbStore.rebindGuestLocationsToUser(guestUserId, user.id, identifier);
+  await rotateSessionCookie(c, dbStore, user.id, config.isProduction);
+  c.set('userId', user.id);
+  await logAudit(user.id, {
+    provider: 'system',
+    action: 'account.login',
+    policyDecision: 'info',
+    summary: `Signed in with ${isEmail ? 'Email' : 'Mobile'} + Password (${displayId})`,
+  });
+  return c.json({ authenticated: true, user: toPublicAuthUser(user) });
+});
+
+app.post('/api/auth/otp/send', async (c) => {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON payload' }, 400);
+  }
+  const parsed = OtpSendInputSchema.safeParse(body);
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0]?.message ?? 'Enter a valid 10-digit mobile number.';
+    return c.json({ error: firstIssue }, 400);
+  }
+  const { mobile, fullName, purpose } = parsed.data;
+  const existing = await dbStore.getAppUserByMobile(mobile);
+  if (purpose === 'signin' && !existing) {
+    return c.json({ error: 'No account found for this number. Switch to Sign Up to create one.' }, 404);
+  }
+  if (purpose === 'signin' && existing && existing.authMode === 'password' && existing.passwordHash) {
+    return c.json(
+      {
+        code: 'AUTH_MODE_MISMATCH',
+        error:
+          'This account was registered with Mobile + Password. Please sign in with Mobile + Password, or register again using Mobile + OTP if you wish to use OTP mode.',
+      },
+      409,
+    );
+  }
+  // Only block signup if the mobile number is already verified (completed first sign-in).
+  if (purpose === 'signup' && existing && existing.mobileVerified) {
+    return c.json({ error: 'An account with this mobile number already exists. Please sign in.' }, 409);
+  }
+
+  const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  const recentCount = await dbStore.countRecentOtpChallenges(mobile, tenMinAgo);
+  if (recentCount >= 3) {
+    return c.json({ error: 'Too many code requests. Please wait a few minutes and try again.' }, 429);
+  }
+
+  const code = generateOtpCode();
+  const codeHash = hashOtpCode(code, mobile);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
+
+  await dbStore.saveOtpChallenge({
+    id: randomUUID(),
+    mobile,
+    purpose,
+    fullName: fullName?.trim() || null,
+    codeHash,
+    attempts: 0,
+    maxAttempts: 5,
+    expiresAt,
+    createdAt: now.toISOString(),
+  });
+
+  const dispatch = await sendSmsOtp(mobile, code);
+  if (!dispatch.sent) {
+    return c.json({ error: dispatch.error ?? 'Could not send verification code.' }, 502);
+  }
+
+  return c.json({
+    sent: true,
+    expiresInSeconds: 600,
+    // devCode is only returned in non-production when no SMS gateway is configured.
+    ...(dispatch.devCode ? { devCode: dispatch.devCode } : {}),
+  });
+});
+
+app.post('/api/auth/email-otp/send', async (c) => {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON payload' }, 400);
+  }
+  const parsed = z
+    .object({
+      email: z.string().trim().toLowerCase().email('Enter a valid email address.'),
+    })
+    .safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message ?? 'Enter a valid email address.' }, 400);
+  }
+  const email = parsed.data.email;
+  const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  const recentCount = await dbStore.countRecentOtpChallenges(email, tenMinAgo);
+  if (recentCount >= 3) {
+    return c.json({ error: 'Too many code requests. Please wait a few minutes and try again.' }, 429);
+  }
+
+  const code = generateOtpCode();
+  const codeHash = hashOtpCode(code, email);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
+
+  await dbStore.saveOtpChallenge({
+    id: randomUUID(),
+    mobile: email,
+    purpose: 'signin',
+    fullName: null,
+    codeHash,
+    attempts: 0,
+    maxAttempts: 5,
+    expiresAt,
+    createdAt: now.toISOString(),
+  });
+
+  const dispatch = await sendEmailOtp(email, code);
+  if (!dispatch.sent) {
+    return c.json({ error: dispatch.error ?? 'Could not send verification email.' }, 502);
+  }
+  return c.json({
+    sent: true,
+    expiresInSeconds: 600,
+    ...(dispatch.devCode ? { devCode: dispatch.devCode } : {}),
+  });
+});
+
+app.post('/api/auth/email-otp/verify', async (c) => {
+  const guestUserId = c.get('userId');
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON payload' }, 400);
+  }
+  const parsed = z
+    .object({
+      email: z.string().trim().toLowerCase().email('Enter a valid email address.'),
+      code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit verification code.'),
+      fullName: z.string().trim().max(80).optional(),
+    })
+    .safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid input.' }, 400);
+  }
+  const { email, code, fullName } = parsed.data;
+  const challenge = await dbStore.getLatestOtpChallenge(email);
+  if (!challenge) {
+    return c.json({ error: 'Code expired or not requested. Please request a new code.' }, 400);
+  }
+  if (Date.parse(challenge.expiresAt) < Date.now()) {
+    await dbStore.consumeOtpChallenge(challenge.id);
+    return c.json({ error: 'Code expired. Please request a new code.' }, 400);
+  }
+  if (challenge.attempts >= challenge.maxAttempts) {
+    await dbStore.consumeOtpChallenge(challenge.id);
+    return c.json({ error: 'Too many incorrect attempts. Please request a new code.' }, 429);
+  }
+  if (!verifyOtpCode(code, email, challenge.codeHash)) {
+    const attempts = await dbStore.incrementOtpAttempts(challenge.id);
+    const remaining = Math.max(0, challenge.maxAttempts - attempts);
+    return c.json(
+      {
+        error:
+          remaining > 0
+            ? `Incorrect code. ${remaining} attempt${remaining === 1 ? '' : 's'} left.`
+            : 'Too many incorrect attempts. Please request a new code.',
+      },
+      401,
+    );
+  }
+
+  await dbStore.consumeOtpChallenge(challenge.id);
+
+  let user = await dbStore.getAppUserByMobile(email);
+  if (!user) {
+    const resolvedName = fullName?.trim() || email.split('@')[0];
+    user = await dbStore.createAppUser({
+      id: guestUserId,
+      mobile: email,
+      fullName: resolvedName,
+      passwordHash: null,
+      authMode: 'otp',
+      mobileVerified: true,
+    });
+  } else {
+    user =
+      (await dbStore.updateAppUser(user.id, {
+        fullName: fullName?.trim() || user.fullName,
+        mobileVerified: true,
+        failedLoginAttempts: 0,
+        lockedUntil: null,
+      })) ?? user;
+  }
+
+  await rotateSessionCookie(c, dbStore, user.id, config.isProduction);
+  c.set('userId', user.id);
+  await logAudit(user.id, {
+    provider: 'system',
+    action: 'account.email_otp_verified',
+    policyDecision: 'info',
+    summary: `Verified Email OTP (${email})`,
+  });
+  return c.json({ verified: true, authenticated: true, email, user: toPublicAuthUser(user) });
+});
+
+app.post('/api/auth/otp/verify', async (c) => {
+  const guestUserId = c.get('userId');
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON payload' }, 400);
+  }
+  const parsed = OtpVerifyInputSchema.safeParse(body);
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0]?.message ?? 'Enter a valid 6-digit code.';
+    return c.json({ error: firstIssue }, 400);
+  }
+  const { mobile, code, fullName } = parsed.data;
+  const challenge = await dbStore.getLatestOtpChallenge(mobile);
+  if (!challenge) {
+    return c.json({ error: 'Code expired or not requested. Please request a new code.' }, 400);
+  }
+  if (Date.parse(challenge.expiresAt) < Date.now()) {
+    await dbStore.consumeOtpChallenge(challenge.id);
+    return c.json({ error: 'Code expired. Please request a new code.' }, 400);
+  }
+  if (challenge.attempts >= challenge.maxAttempts) {
+    await dbStore.consumeOtpChallenge(challenge.id);
+    return c.json({ error: 'Too many incorrect attempts. Please request a new code.' }, 429);
+  }
+  if (!verifyOtpCode(code, mobile, challenge.codeHash)) {
+    const attempts = await dbStore.incrementOtpAttempts(challenge.id);
+    const remaining = Math.max(0, challenge.maxAttempts - attempts);
+    return c.json(
+      {
+        error:
+          remaining > 0
+            ? `Incorrect code. ${remaining} attempt${remaining === 1 ? '' : 's'} left.`
+            : 'Too many incorrect attempts. Please request a new code.',
+      },
+      401,
+    );
+  }
+
+  await dbStore.consumeOtpChallenge(challenge.id);
+
+  let user = await dbStore.getAppUserByMobile(mobile);
+  if (!user) {
+    const resolvedName = fullName?.trim() || challenge.fullName?.trim() || `User ${mobile.slice(-4)}`;
+    user = await dbStore.createAppUser({
+      id: guestUserId,
+      mobile,
+      fullName: resolvedName,
+      passwordHash: null,
+      authMode: 'otp',
+      mobileVerified: true,
+    });
+  } else {
+    user =
+      (await dbStore.updateAppUser(user.id, {
+        fullName: challenge.purpose === 'signup' && !user.mobileVerified && (fullName?.trim() || challenge.fullName?.trim())
+          ? (fullName?.trim() || challenge.fullName?.trim())
+          : user.fullName,
+        authMode: challenge.purpose === 'signup' && !user.mobileVerified ? 'otp' : user.authMode,
+        mobileVerified: true,
+        failedLoginAttempts: 0,
+        lockedUntil: null,
+      })) ?? user;
+    await dbStore.rebindGuestLocationsToUser(guestUserId, user.id, mobile);
+  }
+
+  await rotateSessionCookie(c, dbStore, user.id, config.isProduction);
+  c.set('userId', user.id);
+  await logAudit(user.id, {
+    provider: 'system',
+    action: 'account.otp_verified',
+    policyDecision: 'info',
+    summary: `Verified mobile OTP (+91${mobile})`,
+  });
+  return c.json({ authenticated: true, user: toPublicAuthUser(user) });
+});
+
+app.post('/api/auth/2fa/setup', async (c) => {
+  const userId = c.get('userId');
+  const user = await dbStore.getAppUserById(userId);
+  if (!user) {
+    return c.json({ error: 'Please sign in first to set up two-factor authentication.' }, 401);
+  }
+  if (user.authMode !== 'password') {
+    return c.json(
+      { error: 'Authenticator 2FA is only needed for Email + Password accounts.' },
+      400,
+    );
+  }
+  if (user.totpEnabled) {
+    return c.json({ error: 'Two-factor authentication is already enabled.' }, 409);
+  }
+
+  const secret = generateTotpSecret(20);
+  const encrypted = encryptSecret(secret, `${user.id}:totp`);
+  await dbStore.updateAppUser(user.id, {
+    totpSecretEncrypted: encrypted,
+    totpEnabled: false,
+  });
+  const otpauthUri = buildOtpAuthUri({
+    issuer: 'ShopWithUs',
+    accountLabel: user.mobile.includes('@') ? user.mobile : `+91${user.mobile}`,
+    secret,
+  });
+  return c.json({ secret, otpauthUri, issuer: 'ShopWithUs' });
+});
+
+app.post('/api/auth/2fa/enable', async (c) => {
+  const userId = c.get('userId');
+  const user = await dbStore.getAppUserById(userId);
+  if (!user) {
+    return c.json({ error: 'Please sign in first.' }, 401);
+  }
+  if (!user.totpSecretEncrypted) {
+    return c.json({ error: 'Start 2FA setup first before entering a code.' }, 400);
+  }
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON payload' }, 400);
+  }
+  const parsed = TwoFactorEnableInputSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid code.' }, 400);
+  }
+  const secret = decryptSecret(user.totpSecretEncrypted, `${user.id}:totp`);
+  if (!verifyTotpCode(secret, parsed.data.code)) {
+    return c.json({ error: 'Incorrect authenticator code. Please try again.' }, 401);
+  }
+  const recoveryCodes = generateRecoveryCodes(8);
+  const recoveryHashes = recoveryCodes.map((rc) => hashRecoveryCode(rc, user.id));
+  const updated = await dbStore.updateAppUser(user.id, {
+    totpEnabled: true,
+    backupCodesJson: JSON.stringify(recoveryHashes),
+  });
+  await logAudit(user.id, {
+    provider: 'system',
+    action: 'account.2fa_enabled',
+    policyDecision: 'info',
+    summary: `Enabled authenticator app 2FA (+91${user.mobile})`,
+  });
+  return c.json({
+    enabled: true,
+    recoveryCodes,
+    user: updated ? toPublicAuthUser(updated) : toPublicAuthUser(user),
+  });
+});
+
+app.post('/api/auth/2fa/verify', async (c) => {
+  const guestUserId = c.get('userId');
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON payload' }, 400);
+  }
+  const parsed = TwoFactorVerifyInputSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid verification input.' }, 400);
+  }
+  const tokenPayload = verifyPending2faToken(parsed.data.pending2faToken);
+  if (!tokenPayload) {
+    return c.json({ error: 'Verification session expired. Please sign in again.' }, 401);
+  }
+  const user = await dbStore.getAppUserById(tokenPayload.userId);
+  if (!user || !user.totpEnabled || !user.totpSecretEncrypted) {
+    return c.json({ error: 'Two-factor authentication is not active for this account.' }, 400);
+  }
+
+  const code = parsed.data.code.trim();
+  const secret = decryptSecret(user.totpSecretEncrypted, `${user.id}:totp`);
+  let verified = false;
+  let usedRecoveryCode = false;
+
+  if (/^\d{6}$/.test(code)) {
+    verified = verifyTotpCode(secret, code);
+  } else if (user.backupCodesJson) {
+    let hashes: string[] = [];
+    try {
+      hashes = JSON.parse(user.backupCodesJson) as string[];
+    } catch {
+      hashes = [];
+    }
+    const result = consumeRecoveryCode(hashes, code, user.id);
+    if (result.matched) {
+      verified = true;
+      usedRecoveryCode = true;
+      await dbStore.updateAppUser(user.id, {
+        backupCodesJson: JSON.stringify(result.remainingHashes),
+      });
+    }
+  }
+
+  if (!verified) {
+    return c.json({ error: 'Invalid authenticator or recovery code.' }, 401);
+  }
+
+  await dbStore.rebindGuestLocationsToUser(guestUserId, user.id, user.mobile);
+  await rotateSessionCookie(c, dbStore, user.id, config.isProduction);
+  c.set('userId', user.id);
+  await logAudit(user.id, {
+    provider: 'system',
+    action: usedRecoveryCode ? 'account.2fa_recovery_used' : 'account.2fa_verified',
+    policyDecision: 'info',
+    summary: usedRecoveryCode
+      ? `Signed in using a one-time 2FA recovery code (+91${user.mobile})`
+      : `Verified authenticator app 2FA (+91${user.mobile})`,
+  });
+  return c.json({
+    authenticated: true,
+    usedRecoveryCode,
+    user: toPublicAuthUser(user),
+  });
+});
+
+app.post('/api/auth/2fa/disable', async (c) => {
+  const userId = c.get('userId');
+  const user = await dbStore.getAppUserById(userId);
+  if (!user) {
+    return c.json({ error: 'Please sign in first.' }, 401);
+  }
+  if (!user.totpEnabled || !user.totpSecretEncrypted) {
+    return c.json({ error: 'Two-factor authentication is not enabled.' }, 400);
+  }
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON payload' }, 400);
+  }
+  const parsed = TwoFactorDisableInputSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid input.' }, 400);
+  }
+  const passwordOk = await verifyPassword(parsed.data.password, user.passwordHash);
+  if (!passwordOk) {
+    return c.json({ error: 'Current password is incorrect.' }, 401);
+  }
+  const secret = decryptSecret(user.totpSecretEncrypted, `${user.id}:totp`);
+  if (!verifyTotpCode(secret, parsed.data.code)) {
+    return c.json({ error: 'Incorrect authenticator code.' }, 401);
+  }
+  const updated = await dbStore.updateAppUser(user.id, {
+    totpEnabled: false,
+    totpSecretEncrypted: null,
+    backupCodesJson: null,
+  });
+  await logAudit(user.id, {
+    provider: 'system',
+    action: 'account.2fa_disabled',
+    policyDecision: 'info',
+    summary: `Disabled authenticator app 2FA (+91${user.mobile})`,
+  });
+  return c.json({
+    enabled: false,
+    user: updated ? toPublicAuthUser(updated) : toPublicAuthUser(user),
+  });
+});
+
+app.post('/api/auth/password/forgot', async (c) => {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON payload' }, 400);
+  }
+  const parsed = ForgotPasswordInputSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message ?? 'Enter a valid email address.' }, 400);
+  }
+  const identifier = (parsed.data.email ?? parsed.data.mobile) as string;
+  const isEmail = identifier.includes('@');
+  const user = await dbStore.getAppUserByMobile(identifier);
+  if (!user) {
+    return c.json(
+      {
+        error: isEmail
+          ? 'No account found for this email address.'
+          : 'No account found for this mobile number.',
+      },
+      404,
+    );
+  }
+
+  const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  const recentCount = await dbStore.countRecentOtpChallenges(identifier, tenMinAgo);
+  if (recentCount >= 3) {
+    return c.json({ error: 'Too many reset requests. Please wait a few minutes and try again.' }, 429);
+  }
+
+  const code = generateOtpCode();
+  const codeHash = hashOtpCode(code, identifier);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
+
+  await dbStore.saveOtpChallenge({
+    id: randomUUID(),
+    mobile: identifier,
+    purpose: 'reset',
+    fullName: null,
+    codeHash,
+    attempts: 0,
+    maxAttempts: 5,
+    expiresAt,
+    createdAt: now.toISOString(),
+  });
+
+  const dispatch = isEmail ? await sendEmailOtp(identifier, code) : await sendSmsOtp(identifier, code);
+  if (!dispatch.sent) {
+    return c.json({ error: dispatch.error ?? 'Could not send verification code.' }, 502);
+  }
+
+  return c.json({
+    sent: true,
+    expiresInSeconds: 600,
+    ...(dispatch.devCode ? { devCode: dispatch.devCode } : {}),
+  });
+});
+
+app.post('/api/auth/password/reset', async (c) => {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON payload' }, 400);
+  }
+  const parsed = ResetPasswordInputSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid password reset input.' }, 400);
+  }
+  const { code, newPassword } = parsed.data;
+  const identifier = (parsed.data.email ?? parsed.data.mobile) as string;
+  const isEmail = identifier.includes('@');
+  const user = await dbStore.getAppUserByMobile(identifier);
+  if (!user) {
+    return c.json(
+      {
+        error: isEmail
+          ? 'No account found for this email address.'
+          : 'No account found for this mobile number.',
+      },
+      404,
+    );
+  }
+  const challenge = await dbStore.getLatestOtpChallenge(identifier);
+  if (!challenge || challenge.purpose !== 'reset') {
+    return c.json({ error: 'Reset code expired or not requested. Please request a new code.' }, 400);
+  }
+  if (Date.parse(challenge.expiresAt) < Date.now()) {
+    await dbStore.consumeOtpChallenge(challenge.id);
+    return c.json({ error: 'Reset code expired. Please request a new code.' }, 400);
+  }
+  if (challenge.attempts >= challenge.maxAttempts) {
+    await dbStore.consumeOtpChallenge(challenge.id);
+    return c.json({ error: 'Too many incorrect attempts. Please request a new code.' }, 429);
+  }
+  if (!verifyOtpCode(code, identifier, challenge.codeHash)) {
+    const attempts = await dbStore.incrementOtpAttempts(challenge.id);
+    const remaining = Math.max(0, challenge.maxAttempts - attempts);
+    return c.json(
+      {
+        error:
+          remaining > 0
+            ? `Incorrect code. ${remaining} attempt${remaining === 1 ? '' : 's'} left.`
+            : 'Too many incorrect attempts. Please request a new code.',
+      },
+      401,
+    );
+  }
+
+  await dbStore.consumeOtpChallenge(challenge.id);
+  const passwordHash = await hashPassword(newPassword);
+  await dbStore.updateAppUser(user.id, {
+    passwordHash,
+    mobileVerified: true,
+    failedLoginAttempts: 0,
+    lockedUntil: null,
+  });
+  await logAudit(user.id, {
+    provider: 'system',
+    action: 'account.password_reset',
+    policyDecision: 'info',
+    summary: `Reset account password via verified OTP (${isEmail ? identifier : `+91${identifier}`})`,
+  });
+  return c.json({ ok: true });
+});
+
+app.post('/api/auth/logout', async (c) => {
+  const userId = c.get('userId');
+  const sessionHash = c.get('sessionHash');
+  if (sessionHash) {
+    await dbStore.deleteSessionByHash(sessionHash, userId).catch(() => {});
+  }
+  // Never delete saved addresses or account data on sign-out — only clear the session cookie.
+  clearSessionCookie(c, config.isProduction);
+  return c.json({ ok: true });
+});
+
 // ---- Locations ----
 
 app.get('/api/locations', async (c) => {
   const userId = c.get('userId');
-  return c.json({ locations: await dbStore.listLocations(userId) });
+  const providerRaw = c.req.query('provider');
+  const provider = providerRaw ? parseProviderParam(providerRaw) ?? undefined : undefined;
+  return c.json({ locations: await dbStore.listLocations(userId, provider) });
 });
 
 app.get('/api/locations/map-config', (c) => {
@@ -450,19 +1299,23 @@ app.patch('/api/locations/:id', async (c) => {
 app.patch('/api/locations/:id/default', async (c) => {
   const userId = c.get('userId');
   const id = c.req.param('id');
-  const location = await dbStore.setDefaultLocation(userId, id);
+  const providerRaw = c.req.query('provider');
+  const provider = providerRaw ? parseProviderParam(providerRaw) ?? undefined : undefined;
+  const location = await dbStore.setDefaultLocation(userId, id, provider);
   if (!location) {
     return c.json({ error: 'Location not found' }, 404);
   }
-  const zeptoAdapter = getStoreAdapter('zepto');
-  const zeptoSync = zeptoAdapter ? await zeptoAdapter.syncLocationPreference(userId) : null;
+  const targetProvider: ProviderId = location.provider ?? 'zepto';
+  const adapter = getStoreAdapter(targetProvider);
+  const zeptoSync = adapter ? await adapter.syncLocationPreference(userId) : null;
   await logAudit(userId, {
-    provider: 'system',
+    provider: targetProvider,
     action: 'location.default_changed',
     policyDecision: 'info',
-    summary: `Switched active delivery location to "${location.label}" (${location.pincode})`,
+    summary: `Switched active ${PROVIDER_META[targetProvider].name} delivery location to "${location.label}" (${location.pincode})`,
     details: {
       id: location.id,
+      provider: targetProvider,
       area: location.area,
       pincode: location.pincode,
       zeptoSyncStatus: zeptoSync?.status ?? null,
@@ -611,8 +1464,11 @@ app.get('/api/catalog', async (c) => {
       if (err instanceof ReauthRequiredError) {
         return c.json({ error: err.message, code: err.code }, 401);
       }
-      const zeptoError =
+      const rawErr =
         err instanceof Error ? err.message : 'Unable to reach live store MCP catalog.';
+      const zeptoError = /<!doctype\s+html|<html[\s>]/i.test(rawErr)
+        ? `${PROVIDER_META[activeProvider].name} returned an HTML error page (access denied or unavailable). Showing catalog items instead.`
+        : rawErr.replace(/\s+/g, ' ').trim().slice(0, 240);
       await logAudit(userId, {
         provider: activeProvider,
         action: `${activeProvider}.catalog.live_failed`,
@@ -620,7 +1476,9 @@ app.get('/api/catalog', async (c) => {
         summary: `Live ${PROVIDER_META[activeProvider].name} MCP search failed: ${zeptoError}`,
       });
       // Degrade gracefully to near-real / reference guest catalog on upstream error.
-      const defaultLoc = await dbStore.getDefaultLocation(userId);
+      const defaultLoc =
+        (await dbStore.getDefaultLocation(userId, activeProvider)) ??
+        (await dbStore.getDefaultLocation(userId));
       const snapshots = defaultLoc?.pincode
         ? await dbStore.listPublicPriceSnapshots(activeProvider, defaultLoc.pincode)
         : [];
@@ -646,7 +1504,9 @@ app.get('/api/catalog', async (c) => {
   }
 
   // Guest mode: serve near-real pincode snapshots (or reference catalog) with "Sign in to see the current price" cue.
-  const defaultLoc = await dbStore.getDefaultLocation(userId);
+  const defaultLoc =
+    (await dbStore.getDefaultLocation(userId, activeProvider)) ??
+    (await dbStore.getDefaultLocation(userId));
   const snapshots = defaultLoc?.pincode
     ? await dbStore.listPublicPriceSnapshots(activeProvider, defaultLoc.pincode)
     : [];
@@ -1161,7 +2021,7 @@ async function handleOAuthStartRoute(c: Context<AuthEnv>) {
   let callbackMode: 'auto' | 'manual' = 'manual';
   let callbackNote: string | null = null;
 
-  if (result.mode === 'ready' && result.redirectUri && provider === 'zepto') {
+  if (result.mode === 'ready' && result.redirectUri) {
     const frontendBase = config.isProduction
       ? config.publicBaseOrigin
       : (config.corsOrigins[0] ?? 'http://localhost:5173');

@@ -72,9 +72,26 @@ export const STORE_THEMES: Record<StoreFilter, StoreTheme> = {
     dotColor: '#7C1FB8',
     badgeLetter: 'Z',
   },
+  instamart: {
+    id: 'instamart',
+    label: 'Instamart',
+    shortLabel: 'Instamart',
+    headerBg: '#FC8019',
+    headerText: '#FFFFFF',
+    headerSubText: 'rgba(255,255,255,0.9)',
+    headerChipBg: 'rgba(255,255,255,0.18)',
+    ctaBg: '#E66A00',
+    ctaHoverBg: '#CC5E00',
+    ctaText: '#FFFFFF',
+    ctaTextOnWhite: '#C25500',
+    softWash: '#FFF4EB',
+    borderTint: '#FFD2AD',
+    dotColor: '#FC8019',
+    badgeLetter: 'I',
+  },
 };
 
-export const STORE_ORDER: ProviderId[] = ['zepto'];
+export const STORE_ORDER: ProviderId[] = ['zepto', 'instamart'];
 
 export function getStoreTheme(store: StoreFilter): StoreTheme {
   return STORE_THEMES[store] ?? STORE_THEMES.all;

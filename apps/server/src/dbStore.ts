@@ -1,5 +1,6 @@
 import type {
   AuditLogEntry,
+  AuthUser,
   CartDiffEntry,
   DraftCartItem,
   LocationItem,
@@ -13,7 +14,30 @@ import type {
 } from '@quicksync/shared';
 import type { SessionStore } from './authSession.js';
 
+export interface AppUserRecord extends AuthUser {
+  passwordHash: string | null;
+  totpEnabled: boolean;
+  totpSecretEncrypted: string | null;
+  backupCodesJson: string | null;
+  failedLoginAttempts: number;
+  lockedUntil: string | null;
+}
+
+export interface OtpChallengeRecord {
+  id: string;
+  mobile: string;
+  purpose: 'signup' | 'signin' | 'reset';
+  fullName: string | null;
+  codeHash: string;
+  attempts: number;
+  maxAttempts: number;
+  expiresAt: string;
+  createdAt: string;
+  consumedAt: string | null;
+}
+
 export interface LocationInput {
+  provider?: ProviderId;
   label: string;
   area: string;
   pincode: string;
@@ -95,14 +119,46 @@ export interface DbStore extends SessionStore, RefreshLockProvider {
   ping(): Promise<boolean>;
   close(): Promise<void>;
 
+  // ---- App Users & OTP Challenges ----
+  getAppUserById(userId: string): Promise<AppUserRecord | null>;
+  getAppUserByMobile(mobile: string): Promise<AppUserRecord | null>;
+  createAppUser(input: {
+    id: string;
+    mobile: string;
+    fullName: string;
+    passwordHash: string | null;
+    authMode: 'password' | 'otp';
+    mobileVerified: boolean;
+  }): Promise<AppUserRecord>;
+  updateAppUser(
+    userId: string,
+    updates: {
+      fullName?: string;
+      passwordHash?: string | null;
+      authMode?: 'password' | 'otp';
+      mobileVerified?: boolean;
+      totpEnabled?: boolean;
+      totpSecretEncrypted?: string | null;
+      backupCodesJson?: string | null;
+      failedLoginAttempts?: number;
+      lockedUntil?: string | null;
+    },
+  ): Promise<AppUserRecord | null>;
+  saveOtpChallenge(input: Omit<OtpChallengeRecord, 'consumedAt'>): Promise<OtpChallengeRecord>;
+  getLatestOtpChallenge(mobile: string): Promise<OtpChallengeRecord | null>;
+  incrementOtpAttempts(id: string): Promise<number>;
+  consumeOtpChallenge(id: string): Promise<void>;
+  countRecentOtpChallenges(mobile: string, sinceIso: string): Promise<number>;
+  rebindGuestLocationsToUser(guestUserId: string, targetUserId: string, mobile: string): Promise<number>;
+
   // ---- Locations ----
-  listLocations(userId: string): Promise<LocationItem[]>;
-  getDefaultLocation(userId: string): Promise<LocationItem | null>;
+  listLocations(userId: string, provider?: ProviderId): Promise<LocationItem[]>;
+  getDefaultLocation(userId: string, provider?: ProviderId): Promise<LocationItem | null>;
   createLocation(userId: string, input: LocationInput): Promise<LocationItem>;
   updateLocation(userId: string, id: string, input: LocationInput): Promise<LocationItem | null>;
   deleteLocation(userId: string, id: string): Promise<boolean>;
-  clearAllLocations(userId: string): Promise<number>;
-  setDefaultLocation(userId: string, id: string): Promise<LocationItem | null>;
+  clearAllLocations(userId: string, provider?: ProviderId): Promise<number>;
+  setDefaultLocation(userId: string, id: string, provider?: ProviderId): Promise<LocationItem | null>;
 
   // ---- Provider Connections ----
   listProviderConnections(userId: string): Promise<ProviderConnection[]>;

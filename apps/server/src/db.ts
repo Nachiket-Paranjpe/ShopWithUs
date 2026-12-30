@@ -24,18 +24,22 @@ import type { AppSessionRecord } from './authSession.js';
 import { config } from './config.js';
 import { CosmosDbStore } from './db.cosmos.js';
 import type {
+  AppUserRecord,
   DbStore,
   LocationInput,
   OAuthSessionRecord,
+  OtpChallengeRecord,
   PublicPriceSnapshot,
   RefreshLockHandle,
   WipeResult,
 } from './dbStore.js';
 
 export type {
+  AppUserRecord,
   DbStore,
   LocationInput,
   OAuthSessionRecord,
+  OtpChallengeRecord,
   PublicPriceSnapshot,
   RefreshLockHandle,
   RefreshLockProvider,
@@ -47,12 +51,13 @@ const DB_PATH = config.dbPath
   ? resolve(config.dbPath)
   : join(__dirname, '..', 'data', 'quicksync.sqlite');
 
-const PROVIDERS: ProviderId[] = ['zepto', 'blinkit'];
+const PROVIDERS: ProviderId[] = ['zepto', 'instamart', 'blinkit'];
 const PUBLIC_PRICE_MAX_AGE_MS = 12 * 60 * 60 * 1000;
 
 interface LocationRow {
   id: string;
   user_id: string;
+  provider?: ProviderId | null;
   label: string;
   area: string;
   pincode: string;
@@ -152,6 +157,7 @@ function buildFullAddress(input: LocationInput): string | null {
 function mapLocation(row: LocationRow): LocationItem {
   return {
     id: row.id,
+    provider: (row.provider ?? 'zepto') as ProviderId,
     label: row.label,
     area: row.area,
     pincode: row.pincode,
@@ -277,6 +283,7 @@ export class SqliteDbStore implements DbStore {
       CREATE TABLE IF NOT EXISTS locations (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT 'zepto',
         label TEXT NOT NULL,
         area TEXT NOT NULL,
         pincode TEXT NOT NULL,
@@ -400,13 +407,71 @@ export class SqliteDbStore implements DbStore {
         PRIMARY KEY (provider, pincode, external_sku_id)
       );
 
+      CREATE TABLE IF NOT EXISTS app_users (
+        id TEXT PRIMARY KEY,
+        mobile TEXT NOT NULL UNIQUE,
+        full_name TEXT NOT NULL,
+        password_hash TEXT,
+        auth_mode TEXT NOT NULL DEFAULT 'password',
+        mobile_verified INTEGER NOT NULL DEFAULT 0,
+        totp_enabled INTEGER NOT NULL DEFAULT 0,
+        totp_secret_encrypted TEXT,
+        backup_codes_json TEXT,
+        failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+        locked_until TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS otp_challenges (
+        id TEXT PRIMARY KEY,
+        mobile TEXT NOT NULL,
+        purpose TEXT NOT NULL,
+        full_name TEXT,
+        code_hash TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 5,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        consumed_at TEXT
+      );
+
       CREATE INDEX IF NOT EXISTS idx_app_sessions_user ON app_sessions(user_id);
       CREATE INDEX IF NOT EXISTS idx_locations_user ON locations(user_id, is_default DESC, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_otp_mobile_created ON otp_challenges(mobile, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_draft_cart_user_provider ON draft_cart_items(user_id, provider);
       CREATE INDEX IF NOT EXISTS idx_sync_jobs_user_provider ON sync_jobs(user_id, provider, started_at DESC);
       CREATE INDEX IF NOT EXISTS idx_audit_logs_user_created ON audit_logs(user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_oauth_sessions_expires ON oauth_sessions(expires_at);
     `);
+    // Non-destructive migration: preserve all existing saved addresses and default them to 'zepto'.
+    const locCols = this.sqlite
+      .prepare('PRAGMA table_info(locations)')
+      .all() as Array<{ name: string }>;
+    if (!locCols.some((c) => c.name === 'provider')) {
+      this.sqlite.exec("ALTER TABLE locations ADD COLUMN provider TEXT NOT NULL DEFAULT 'zepto'");
+    }
+    this.sqlite.exec('CREATE INDEX IF NOT EXISTS idx_locations_user_provider ON locations(user_id, provider, is_default DESC, created_at ASC)');
+
+    // Non-destructive 2FA column migration on existing app_users table.
+    const userCols = this.sqlite
+      .prepare('PRAGMA table_info(app_users)')
+      .all() as Array<{ name: string }>;
+    if (!userCols.some((c) => c.name === 'totp_enabled')) {
+      this.sqlite.exec('ALTER TABLE app_users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!userCols.some((c) => c.name === 'totp_secret_encrypted')) {
+      this.sqlite.exec('ALTER TABLE app_users ADD COLUMN totp_secret_encrypted TEXT');
+    }
+    if (!userCols.some((c) => c.name === 'backup_codes_json')) {
+      this.sqlite.exec('ALTER TABLE app_users ADD COLUMN backup_codes_json TEXT');
+    }
+    if (!userCols.some((c) => c.name === 'failed_login_attempts')) {
+      this.sqlite.exec('ALTER TABLE app_users ADD COLUMN failed_login_attempts INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!userCols.some((c) => c.name === 'locked_until')) {
+      this.sqlite.exec('ALTER TABLE app_users ADD COLUMN locked_until TEXT');
+    }
     this.initialized = true;
   }
 
@@ -437,6 +502,7 @@ export class SqliteDbStore implements DbStore {
     `);
     stmt.run(userId, 'blinkit', 'Deep-link handoff', now);
     stmt.run(userId, 'zepto', 'Not connected', now);
+    stmt.run(userId, 'instamart', 'Not connected', now);
   }
 
   // ---- SessionStore ----
@@ -571,44 +637,344 @@ export class SqliteDbStore implements DbStore {
       .run(`${userId}:${provider}`, handle.token);
   }
 
+  // ---- App Users & OTP Challenges ----
+
+  private mapAppUser(row: {
+    id: string;
+    mobile: string;
+    full_name: string;
+    password_hash: string | null;
+    auth_mode: string;
+    mobile_verified: number;
+    totp_enabled?: number;
+    totp_secret_encrypted?: string | null;
+    backup_codes_json?: string | null;
+    failed_login_attempts?: number;
+    locked_until?: string | null;
+    created_at: string;
+    updated_at: string;
+  }): AppUserRecord {
+    return {
+      id: row.id,
+      mobile: row.mobile,
+      fullName: row.full_name,
+      passwordHash: row.password_hash,
+      authMode: row.auth_mode === 'otp' ? 'otp' : 'password',
+      mobileVerified: row.mobile_verified === 1,
+      twoFactorEnabled: Number(row.totp_enabled ?? 0) === 1,
+      totpEnabled: Number(row.totp_enabled ?? 0) === 1,
+      totpSecretEncrypted: row.totp_secret_encrypted ?? null,
+      backupCodesJson: row.backup_codes_json ?? null,
+      failedLoginAttempts: Number(row.failed_login_attempts ?? 0),
+      lockedUntil: row.locked_until ?? null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  async getAppUserById(userId: string): Promise<AppUserRecord | null> {
+    const row = this.sqlite
+      .prepare('SELECT * FROM app_users WHERE id = ?')
+      .get(userId) as
+      | {
+          id: string;
+          mobile: string;
+          full_name: string;
+          password_hash: string | null;
+          auth_mode: string;
+          mobile_verified: number;
+          created_at: string;
+          updated_at: string;
+        }
+      | undefined;
+    return row ? this.mapAppUser(row) : null;
+  }
+
+  async getAppUserByMobile(mobile: string): Promise<AppUserRecord | null> {
+    const row = this.sqlite
+      .prepare('SELECT * FROM app_users WHERE mobile = ?')
+      .get(mobile) as
+      | {
+          id: string;
+          mobile: string;
+          full_name: string;
+          password_hash: string | null;
+          auth_mode: string;
+          mobile_verified: number;
+          created_at: string;
+          updated_at: string;
+        }
+      | undefined;
+    return row ? this.mapAppUser(row) : null;
+  }
+
+  async createAppUser(input: {
+    id: string;
+    mobile: string;
+    fullName: string;
+    passwordHash: string | null;
+    authMode: 'password' | 'otp';
+    mobileVerified: boolean;
+  }): Promise<AppUserRecord> {
+    const now = new Date().toISOString();
+    this.sqlite.exec('BEGIN IMMEDIATE');
+    try {
+      this.sqlite
+        .prepare('INSERT OR IGNORE INTO users (id, display_label, created_at, last_seen_at) VALUES (?, ?, ?, ?)')
+        .run(input.id, input.fullName, now, now);
+      this.ensureUserConnectionsSync(input.id);
+      this.sqlite
+        .prepare(`
+          INSERT INTO app_users (id, mobile, full_name, password_hash, auth_mode, mobile_verified, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          input.id,
+          input.mobile,
+          input.fullName,
+          input.passwordHash,
+          input.authMode,
+          input.mobileVerified ? 1 : 0,
+          now,
+          now,
+        );
+      this.sqlite.exec('COMMIT');
+    } catch (err) {
+      this.sqlite.exec('ROLLBACK');
+      throw err;
+    }
+    return {
+      id: input.id,
+      mobile: input.mobile,
+      fullName: input.fullName,
+      passwordHash: input.passwordHash,
+      authMode: input.authMode,
+      mobileVerified: input.mobileVerified,
+      twoFactorEnabled: false,
+      totpEnabled: false,
+      totpSecretEncrypted: null,
+      backupCodesJson: null,
+      failedLoginAttempts: 0,
+      lockedUntil: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  async updateAppUser(
+    userId: string,
+    updates: {
+      fullName?: string;
+      passwordHash?: string | null;
+      authMode?: 'password' | 'otp';
+      mobileVerified?: boolean;
+      totpEnabled?: boolean;
+      totpSecretEncrypted?: string | null;
+      backupCodesJson?: string | null;
+      failedLoginAttempts?: number;
+      lockedUntil?: string | null;
+    },
+  ): Promise<AppUserRecord | null> {
+    const existing = await this.getAppUserById(userId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const fullName = updates.fullName ?? existing.fullName;
+    const passwordHash = updates.passwordHash !== undefined ? updates.passwordHash : existing.passwordHash;
+    const authMode = updates.authMode ?? existing.authMode;
+    const mobileVerified = updates.mobileVerified !== undefined ? updates.mobileVerified : existing.mobileVerified;
+    const totpEnabled = updates.totpEnabled !== undefined ? updates.totpEnabled : existing.totpEnabled;
+    const totpSecretEncrypted =
+      updates.totpSecretEncrypted !== undefined ? updates.totpSecretEncrypted : existing.totpSecretEncrypted;
+    const backupCodesJson =
+      updates.backupCodesJson !== undefined ? updates.backupCodesJson : existing.backupCodesJson;
+    const failedLoginAttempts =
+      updates.failedLoginAttempts !== undefined
+        ? updates.failedLoginAttempts
+        : existing.failedLoginAttempts;
+    const lockedUntil = updates.lockedUntil !== undefined ? updates.lockedUntil : existing.lockedUntil;
+    this.sqlite
+      .prepare(`
+        UPDATE app_users
+        SET full_name = ?, password_hash = ?, auth_mode = ?, mobile_verified = ?,
+            totp_enabled = ?, totp_secret_encrypted = ?, backup_codes_json = ?,
+            failed_login_attempts = ?, locked_until = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        fullName,
+        passwordHash,
+        authMode,
+        mobileVerified ? 1 : 0,
+        totpEnabled ? 1 : 0,
+        totpSecretEncrypted,
+        backupCodesJson,
+        failedLoginAttempts,
+        lockedUntil,
+        now,
+        userId,
+      );
+    return {
+      ...existing,
+      fullName,
+      passwordHash,
+      authMode,
+      mobileVerified,
+      twoFactorEnabled: totpEnabled,
+      totpEnabled,
+      totpSecretEncrypted,
+      backupCodesJson,
+      failedLoginAttempts,
+      lockedUntil,
+      updatedAt: now,
+    };
+  }
+
+  async saveOtpChallenge(input: Omit<OtpChallengeRecord, 'consumedAt'>): Promise<OtpChallengeRecord> {
+    this.sqlite
+      .prepare(`
+        INSERT INTO otp_challenges (id, mobile, purpose, full_name, code_hash, attempts, max_attempts, expires_at, created_at, consumed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+      `)
+      .run(
+        input.id,
+        input.mobile,
+        input.purpose,
+        input.fullName,
+        input.codeHash,
+        input.attempts,
+        input.maxAttempts,
+        input.expiresAt,
+        input.createdAt,
+      );
+    return { ...input, consumedAt: null };
+  }
+
+  async getLatestOtpChallenge(mobile: string): Promise<OtpChallengeRecord | null> {
+    const row = this.sqlite
+      .prepare(`
+        SELECT * FROM otp_challenges
+        WHERE mobile = ? AND consumed_at IS NULL
+        ORDER BY created_at DESC
+        LIMIT 1
+      `)
+      .get(mobile) as
+      | {
+          id: string;
+          mobile: string;
+          purpose: 'signup' | 'signin' | 'reset';
+          full_name: string | null;
+          code_hash: string;
+          attempts: number;
+          max_attempts: number;
+          expires_at: string;
+          created_at: string;
+          consumed_at: string | null;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      mobile: row.mobile,
+      purpose: row.purpose,
+      fullName: row.full_name,
+      codeHash: row.code_hash,
+      attempts: row.attempts,
+      maxAttempts: row.max_attempts,
+      expiresAt: row.expires_at,
+      createdAt: row.created_at,
+      consumedAt: row.consumed_at,
+    };
+  }
+
+  async incrementOtpAttempts(id: string): Promise<number> {
+    this.sqlite.prepare('UPDATE otp_challenges SET attempts = attempts + 1 WHERE id = ?').run(id);
+    const row = this.sqlite
+      .prepare('SELECT attempts FROM otp_challenges WHERE id = ?')
+      .get(id) as { attempts: number } | undefined;
+    return row?.attempts ?? 0;
+  }
+
+  async consumeOtpChallenge(id: string): Promise<void> {
+    this.sqlite
+      .prepare('UPDATE otp_challenges SET consumed_at = ? WHERE id = ?')
+      .run(new Date().toISOString(), id);
+  }
+
+  async countRecentOtpChallenges(mobile: string, sinceIso: string): Promise<number> {
+    const row = this.sqlite
+      .prepare('SELECT COUNT(*) AS cnt FROM otp_challenges WHERE mobile = ? AND created_at >= ?')
+      .get(mobile, sinceIso) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  async rebindGuestLocationsToUser(
+    guestUserId: string,
+    targetUserId: string,
+    mobile: string,
+  ): Promise<number> {
+    if (!guestUserId || !targetUserId || guestUserId === targetUserId) return 0;
+    const normalized = mobile.replace(/\D/g, '').slice(-10);
+    // Non-destructive move: reassigns guest addresses for this user/mobile to the signed-in account.
+    const result = this.sqlite
+      .prepare(`
+        UPDATE locations
+        SET user_id = ?
+        WHERE user_id = ? AND (contact_number IS NULL OR contact_number = '' OR contact_number LIKE ?)
+      `)
+      .run(targetUserId, guestUserId, `%${normalized}`);
+    return Number(result.changes ?? 0);
+  }
+
   // ---- Locations ----
 
-  async listLocations(userId: string): Promise<LocationItem[]> {
-    const rows = this.sqlite
-      .prepare('SELECT * FROM locations WHERE user_id = ? ORDER BY is_default DESC, created_at ASC')
-      .all(userId) as unknown as LocationRow[];
+  async listLocations(userId: string, provider?: ProviderId): Promise<LocationItem[]> {
+    const rows = provider
+      ? (this.sqlite
+          .prepare('SELECT * FROM locations WHERE user_id = ? AND provider = ? ORDER BY is_default DESC, created_at ASC')
+          .all(userId, provider) as unknown as LocationRow[])
+      : (this.sqlite
+          .prepare('SELECT * FROM locations WHERE user_id = ? ORDER BY is_default DESC, created_at ASC')
+          .all(userId) as unknown as LocationRow[]);
     return rows.map(mapLocation);
   }
 
-  async getDefaultLocation(userId: string): Promise<LocationItem | null> {
-    const row = this.sqlite
-      .prepare('SELECT * FROM locations WHERE user_id = ? ORDER BY is_default DESC, created_at ASC LIMIT 1')
-      .get(userId) as unknown as LocationRow | undefined;
+  async getDefaultLocation(userId: string, provider?: ProviderId): Promise<LocationItem | null> {
+    const row = provider
+      ? (this.sqlite
+          .prepare('SELECT * FROM locations WHERE user_id = ? AND provider = ? ORDER BY is_default DESC, created_at ASC LIMIT 1')
+          .get(userId, provider) as unknown as LocationRow | undefined)
+      : (this.sqlite
+          .prepare('SELECT * FROM locations WHERE user_id = ? ORDER BY is_default DESC, created_at ASC LIMIT 1')
+          .get(userId) as unknown as LocationRow | undefined);
     return row ? mapLocation(row) : null;
   }
 
   async createLocation(userId: string, input: LocationInput): Promise<LocationItem> {
     const id = `loc-${randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
+    const provider: ProviderId = input.provider ?? 'zepto';
     const makeDefault = Boolean(input.isDefault);
     const fullAddress = buildFullAddress(input);
 
     this.sqlite.exec('BEGIN IMMEDIATE');
     try {
       if (makeDefault) {
-        this.sqlite.prepare('UPDATE locations SET is_default = 0 WHERE user_id = ?').run(userId);
+        this.sqlite
+          .prepare('UPDATE locations SET is_default = 0 WHERE user_id = ? AND provider = ?')
+          .run(userId, provider);
       }
       this.sqlite
         .prepare(`
           INSERT INTO locations (
-            id, user_id, label, area, pincode, flat_details, building_name, landmark,
+            id, user_id, provider, label, area, pincode, flat_details, building_name, landmark,
             city, state, full_address, contact_name, contact_number,
             lat, lng, is_default, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           id,
           userId,
+          provider,
           input.label,
           input.area,
           input.pincode,
@@ -647,6 +1013,7 @@ export class SqliteDbStore implements DbStore {
       .get(id, userId) as unknown as LocationRow | undefined;
     if (!existing) return null;
 
+    const provider: ProviderId = input.provider ?? (existing.provider ?? 'zepto');
     const fullAddress = buildFullAddress(input);
     const nextDefault =
       input.isDefault !== undefined ? (input.isDefault ? 1 : 0) : existing.is_default;
@@ -654,17 +1021,20 @@ export class SqliteDbStore implements DbStore {
     this.sqlite.exec('BEGIN IMMEDIATE');
     try {
       if (nextDefault === 1) {
-        this.sqlite.prepare('UPDATE locations SET is_default = 0 WHERE user_id = ?').run(userId);
+        this.sqlite
+          .prepare('UPDATE locations SET is_default = 0 WHERE user_id = ? AND provider = ?')
+          .run(userId, provider);
       }
       this.sqlite
         .prepare(`
           UPDATE locations
-          SET label = ?, area = ?, pincode = ?, flat_details = ?, building_name = ?,
+          SET provider = ?, label = ?, area = ?, pincode = ?, flat_details = ?, building_name = ?,
               landmark = ?, city = ?, state = ?, full_address = ?, contact_name = ?,
               contact_number = ?, lat = ?, lng = ?, is_default = ?
           WHERE id = ? AND user_id = ?
         `)
         .run(
+          provider,
           input.label,
           input.area,
           input.pincode,
@@ -696,17 +1066,18 @@ export class SqliteDbStore implements DbStore {
 
   async deleteLocation(userId: string, id: string): Promise<boolean> {
     const existing = this.sqlite
-      .prepare('SELECT id, is_default FROM locations WHERE id = ? AND user_id = ?')
-      .get(id, userId) as { id: string; is_default: number } | undefined;
+      .prepare('SELECT id, provider, is_default FROM locations WHERE id = ? AND user_id = ?')
+      .get(id, userId) as { id: string; provider?: ProviderId; is_default: number } | undefined;
     if (!existing) return false;
+    const provider: ProviderId = existing.provider ?? 'zepto';
 
     this.sqlite.exec('BEGIN IMMEDIATE');
     try {
       this.sqlite.prepare('DELETE FROM locations WHERE id = ? AND user_id = ?').run(id, userId);
       if (existing.is_default === 1) {
         const next = this.sqlite
-          .prepare('SELECT id FROM locations WHERE user_id = ? ORDER BY created_at ASC LIMIT 1')
-          .get(userId) as { id: string } | undefined;
+          .prepare('SELECT id FROM locations WHERE user_id = ? AND provider = ? ORDER BY created_at ASC LIMIT 1')
+          .get(userId, provider) as { id: string } | undefined;
         if (next) {
           this.sqlite
             .prepare('UPDATE locations SET is_default = 1 WHERE id = ? AND user_id = ?')
@@ -721,23 +1092,28 @@ export class SqliteDbStore implements DbStore {
     return true;
   }
 
-  async clearAllLocations(userId: string): Promise<number> {
-    const result = this.sqlite.prepare('DELETE FROM locations WHERE user_id = ?').run(userId);
+  async clearAllLocations(userId: string, provider?: ProviderId): Promise<number> {
+    const result = provider
+      ? this.sqlite.prepare('DELETE FROM locations WHERE user_id = ? AND provider = ?').run(userId, provider)
+      : this.sqlite.prepare('DELETE FROM locations WHERE user_id = ?').run(userId);
     return Number(result.changes ?? 0);
   }
 
-  async setDefaultLocation(userId: string, id: string): Promise<LocationItem | null> {
+  async setDefaultLocation(userId: string, id: string, provider?: ProviderId): Promise<LocationItem | null> {
     const existing = this.sqlite
       .prepare('SELECT * FROM locations WHERE id = ? AND user_id = ?')
       .get(id, userId) as unknown as LocationRow | undefined;
     if (!existing) return null;
+    const targetProvider: ProviderId = provider ?? existing.provider ?? 'zepto';
 
     this.sqlite.exec('BEGIN IMMEDIATE');
     try {
-      this.sqlite.prepare('UPDATE locations SET is_default = 0 WHERE user_id = ?').run(userId);
       this.sqlite
-        .prepare('UPDATE locations SET is_default = 1 WHERE id = ? AND user_id = ?')
-        .run(id, userId);
+        .prepare('UPDATE locations SET is_default = 0 WHERE user_id = ? AND provider = ?')
+        .run(userId, targetProvider);
+      this.sqlite
+        .prepare('UPDATE locations SET is_default = 1, provider = ? WHERE id = ? AND user_id = ?')
+        .run(targetProvider, id, userId);
       this.sqlite.exec('COMMIT');
     } catch (err) {
       this.sqlite.exec('ROLLBACK');

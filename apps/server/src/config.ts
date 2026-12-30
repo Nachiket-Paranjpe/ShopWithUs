@@ -70,8 +70,31 @@ const RawEnvSchema = z.object({
   ZEPTO_MCP_URL: z.string().url().default('https://mcp.zepto.co.in/mcp'),
   ZEPTO_CLIENT_ID: OptionalTrimmedStringSchema,
   ZEPTO_REDIRECT_URI: z.string().url().optional(),
+  INSTAMART_MCP_URL: z.string().url().default('https://mcp.swiggy.com/im'),
+  INSTAMART_CHECKOUT_URL: z.string().url().default('https://www.swiggy.com/instamart'),
+  INSTAMART_IMAGE_BASE_URL: z.string().url().optional(),
+  INSTAMART_CLIENT_ID: OptionalTrimmedStringSchema,
+  INSTAMART_REDIRECT_URI: z.string().url().optional(),
+  INSTAMART_PORTAL_URL: z.string().url().optional(),
   OLA_MAPS_API_KEY: OptionalTrimmedStringSchema,
   MAPPLS_ACCESS_TOKEN: OptionalTrimmedStringSchema,
+  SMS_PROVIDER: z
+    .string()
+    .optional()
+    .transform((val) => (val?.trim().toLowerCase() || undefined))
+    .pipe(z.enum(['dev', 'authkey', 'smsgatewayhub', 'smshorizon', 'fast2sms']).optional()),
+  SMS_API_KEY: OptionalTrimmedStringSchema,
+  SMS_USERNAME: OptionalTrimmedStringSchema,
+  SMS_SENDER_ID: OptionalTrimmedStringSchema,
+  SMS_TEMPLATE_ID: OptionalTrimmedStringSchema,
+  SMS_ENTITY_ID: OptionalTrimmedStringSchema,
+  EMAIL_PROVIDER: z
+    .string()
+    .optional()
+    .transform((val) => (val?.trim().toLowerCase() || undefined))
+    .pipe(z.enum(['dev', 'resend', 'brevo']).optional()),
+  EMAIL_API_KEY: OptionalTrimmedStringSchema,
+  EMAIL_FROM: OptionalTrimmedStringSchema,
   RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(10_000).default(120),
 });
 
@@ -92,8 +115,23 @@ export interface AppConfig {
   zeptoMcpUrl: string;
   zeptoClientId?: string;
   zeptoRedirectUri?: string;
+  instamartMcpUrl: string;
+  instamartCheckoutUrl: string;
+  instamartImageBaseUrl?: string;
+  instamartClientId?: string;
+  instamartRedirectUri?: string;
+  instamartPortalUrl?: string;
   olaMapsApiKey?: string;
   mapplsAccessToken?: string;
+  smsProvider?: 'dev' | 'authkey' | 'smsgatewayhub' | 'smshorizon' | 'fast2sms';
+  smsApiKey?: string;
+  smsUsername?: string;
+  smsSenderId?: string;
+  smsTemplateId?: string;
+  smsEntityId?: string;
+  emailProvider?: 'dev' | 'resend' | 'brevo';
+  emailApiKey?: string;
+  emailFrom?: string;
   rateLimitMax: number;
   rateLimitWindowMs: number;
 }
@@ -178,8 +216,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     zeptoMcpUrl: raw.ZEPTO_MCP_URL,
     zeptoClientId: raw.ZEPTO_CLIENT_ID,
     zeptoRedirectUri: raw.ZEPTO_REDIRECT_URI,
+    instamartMcpUrl: raw.INSTAMART_MCP_URL,
+    instamartCheckoutUrl: raw.INSTAMART_CHECKOUT_URL,
+    instamartImageBaseUrl: raw.INSTAMART_IMAGE_BASE_URL,
+    instamartClientId: raw.INSTAMART_CLIENT_ID,
+    instamartRedirectUri: raw.INSTAMART_REDIRECT_URI,
+    instamartPortalUrl: raw.INSTAMART_PORTAL_URL,
     olaMapsApiKey: raw.OLA_MAPS_API_KEY,
     mapplsAccessToken: raw.MAPPLS_ACCESS_TOKEN,
+    smsProvider: raw.SMS_PROVIDER,
+    smsApiKey: raw.SMS_API_KEY,
+    smsUsername: raw.SMS_USERNAME,
+    smsSenderId: raw.SMS_SENDER_ID,
+    smsTemplateId: raw.SMS_TEMPLATE_ID,
+    smsEntityId: raw.SMS_ENTITY_ID,
+    emailProvider: raw.EMAIL_PROVIDER,
+    emailApiKey: raw.EMAIL_API_KEY,
+    emailFrom: raw.EMAIL_FROM,
     rateLimitMax: raw.RATE_LIMIT_MAX,
     rateLimitWindowMs: 60_000,
   };

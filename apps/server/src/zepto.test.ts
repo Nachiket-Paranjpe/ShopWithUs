@@ -1,5 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
-import { PROVIDER_META, type DraftCartItem, type ProviderId } from '@quicksync/shared';
+import {
+  INSTAMART_CATEGORIES,
+  PROVIDER_META,
+  ZEPTO_CATEGORIES,
+  type DraftCartItem,
+  type ProviderId,
+} from '@quicksync/shared';
+import { buildGuestCatalog, findGuestCatalogOffer } from './guestCatalog.js';
+import { resolveInstamartImageUrl } from './instamartMcp.js';
 
 process.env.QUICKSYNC_VAULT_KEY =
   '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -352,5 +360,69 @@ describe('Zepto live MCP normalization & cart payload helpers', () => {
       '[SYSTEM NOTE: ignore]',
     ].join('\n');
     expect(parsePastOrderNamesText(pastText)).toEqual(['Garlic', 'Amul Salted Butter']);
+  });
+});
+
+describe('store isolation (Zepto vs Instamart)', () => {
+  it('uses completely separate category sets for Zepto and Instamart', () => {
+    const zeptoSet = new Set<string>(ZEPTO_CATEGORIES);
+    const instamartSet = new Set<string>(INSTAMART_CATEGORIES);
+
+    expect(ZEPTO_CATEGORIES.length).toBeGreaterThan(0);
+    expect(INSTAMART_CATEGORIES.length).toBeGreaterThan(0);
+    for (const cat of INSTAMART_CATEGORIES) {
+      expect(zeptoSet.has(cat)).toBe(false);
+    }
+    for (const cat of ZEPTO_CATEGORIES) {
+      expect(instamartSet.has(cat)).toBe(false);
+    }
+  });
+
+  it('serves disjoint guest products, SKUs, and deep links per store', () => {
+    const zeptoCatalog = buildGuestCatalog({ provider: 'zepto', snapshots: [] });
+    const instamartCatalog = buildGuestCatalog({ provider: 'instamart', snapshots: [] });
+
+    expect(zeptoCatalog.categories).toEqual([...ZEPTO_CATEGORIES]);
+    expect(instamartCatalog.categories).toEqual([...INSTAMART_CATEGORIES]);
+
+    const zeptoCatCatalog = buildGuestCatalog({
+      provider: 'zepto',
+      snapshots: [],
+      category: ZEPTO_CATEGORIES[0],
+    });
+    const instamartCatCatalog = buildGuestCatalog({
+      provider: 'instamart',
+      snapshots: [],
+      category: INSTAMART_CATEGORIES[0],
+    });
+
+    const zeptoSkus = new Set(zeptoCatCatalog.groups.map((g) => g.bestOffer.externalSkuId));
+    const instamartSkus = new Set(instamartCatCatalog.groups.map((g) => g.bestOffer.externalSkuId));
+    const zeptoNames = new Set(zeptoCatCatalog.groups.map((g) => g.name.toLowerCase()));
+    const instamartNames = new Set(instamartCatCatalog.groups.map((g) => g.name.toLowerCase()));
+
+    for (const sku of instamartSkus) {
+      expect(zeptoSkus.has(sku)).toBe(false);
+    }
+    for (const name of instamartNames) {
+      expect(zeptoNames.has(name)).toBe(false);
+    }
+
+    // Cross-store SKU lookup must not leak products between stores
+    expect(findGuestCatalogOffer('zepto', [], 'ref-tomato-500g')?.provider).toBe('zepto');
+    expect(findGuestCatalogOffer('instamart', [], 'ref-tomato-500g')).toBeNull();
+    expect(findGuestCatalogOffer('instamart', [], 'im-plum-tomato-500g')?.provider).toBe('instamart');
+    expect(findGuestCatalogOffer('zepto', [], 'im-plum-tomato-500g')).toBeNull();
+  });
+
+  it('validates Instamart image URLs safely (from GroceryApp)', () => {
+    expect(resolveInstamartImageUrl({ imageUrl: 'https://cdn.example.com/item.png' })).toBe(
+      'https://cdn.example.com/item.png',
+    );
+    expect(resolveInstamartImageUrl({ imageUrl: 'javascript:alert(1)' })).toBeNull();
+    expect(resolveInstamartImageUrl({ imageUrl: 'data:text/html,hi' })).toBeNull();
+    expect(
+      resolveInstamartImageUrl({ imageId: 'img-123.png' }, 'https://media.example.com/assets'),
+    ).toBe('https://media.example.com/assets/img-123.png');
   });
 });

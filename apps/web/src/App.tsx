@@ -7,7 +7,6 @@ import {
   Search,
   ShoppingBag,
   ShoppingCart,
-  SlidersHorizontal,
   User,
   UserCheck,
   X,
@@ -15,7 +14,9 @@ import {
 } from 'lucide-react';
 import {
   BUY_AGAIN_CATEGORY,
-  CATALOG_CATEGORIES,
+  getProviderCategories,
+  PROVIDER_META,
+  type AuthUser,
   type CreateLocationInput,
   type ProductGroup,
   type ProductOffer,
@@ -32,19 +33,15 @@ import { CartSyncView } from './components/CartSyncView';
 import { SyncApprovalModal } from './components/SyncApprovalModal';
 import { ActivityLogView } from './components/ActivityLogView';
 import { LoginView } from './components/LoginView';
+import { ShopWithUsAuthView } from './components/ShopWithUsAuthView';
+import { AccountSecurityModal } from './components/AccountSecurityModal';
 import { useToast } from './components/Toast';
 
 type AppTab = 'shop' | 'cart' | 'log' | 'login';
 
-const SORT_OPTIONS = [
-  { id: 'lowest_price', label: 'Best Price' },
-  { id: 'unit_price', label: 'Unit Price' },
-  { id: 'fastest_eta', label: 'Fastest ETA' },
-  { id: 'discount', label: 'Top Savings' },
-] as const;
-
 const STORE_PILLS: Array<{ id: StoreFilter; label: string; dot: string }> = [
   { id: 'zepto', label: 'Zepto', dot: '#F9105E' },
+  { id: 'instamart', label: 'Instamart', dot: '#FC8019' },
 ];
 
 export function App() {
@@ -53,16 +50,29 @@ export function App() {
 
   const [activeTab, setActiveTab] = useState<AppTab>('shop');
   const [activeStore, setActiveStore] = useState<StoreFilter>('zepto');
+  const activeProvider: ProviderId = activeStore === 'instamart' ? 'instamart' : 'zepto';
   const [activeCategory, setActiveCategory] = useState<string>('All');
-  const [sortBy, setSortBy] = useState<string>('lowest_price');
+  const sortBy = 'lowest_price';
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [extraGroups, setExtraGroups] = useState<ProductGroup[]>([]);
   const [loadedPage, setLoadedPage] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMorePages, setHasMorePages] = useState<boolean | null>(null);
-  const [knownCategories, setKnownCategories] = useState<string[]>([...CATALOG_CATEGORIES]);
-  const [allCategoryCounts, setAllCategoryCounts] = useState<Record<string, number>>({});
+  const [knownCategoriesByStore, setKnownCategoriesByStore] = useState<
+    Record<ProviderId, string[]>
+  >({
+    zepto: [...getProviderCategories('zepto')],
+    instamart: [...getProviderCategories('instamart')],
+    blinkit: [...getProviderCategories('blinkit')],
+  });
+  const [allCategoryCountsByStore, setAllCategoryCountsByStore] = useState<
+    Record<ProviderId, Record<string, number>>
+  >({
+    zepto: {},
+    instamart: {},
+    blinkit: {},
+  });
 
   const [detailGroup, setDetailGroup] = useState<ProductGroup | null>(null);
   const [locationSheetOpen, setLocationSheetOpen] = useState(false);
@@ -74,8 +84,31 @@ export function App() {
     resumeCheckoutProvider: ProviderId | null;
   }>({ tab: 'shop', category: 'All', q: '', resumeCheckoutProvider: null });
   const [pendingResumeCheckout, setPendingResumeCheckout] = useState<ProviderId | null>(null);
+  const [startingStoreSignIn, setStartingStoreSignIn] = useState(false);
+  const [showAccountAuth, setShowAccountAuth] = useState(false);
+  const [accountAuthScreen, setAccountAuthScreen] = useState<'signup' | 'signin'>('signup');
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
 
-  const openLoginScreen = (options?: { resumeCheckoutProvider?: ProviderId | null }) => {
+  const buildReturnToUrl = (state = returnState): string => {
+    const params = new URLSearchParams();
+    params.set('tab', state.tab);
+    if (state.category && state.category !== 'All') {
+      params.set('cat', state.category);
+    }
+    if (state.q.trim()) {
+      params.set('q', state.q.trim());
+    }
+    if (state.resumeCheckoutProvider) {
+      params.set('resumeCheckout', state.resumeCheckoutProvider);
+    }
+    return `/?${params.toString()}`;
+  };
+
+  const openLoginScreen = async (options?: {
+    resumeCheckoutProvider?: ProviderId | null;
+    forceAccountView?: boolean;
+  }) => {
+    const targetProvider = options?.resumeCheckoutProvider ?? activeProvider;
     const nextReturn = {
       tab: activeTab === 'login' ? returnState.tab : (activeTab as 'shop' | 'cart' | 'log'),
       category: activeCategory,
@@ -88,23 +121,40 @@ export function App() {
     } catch {
       // Ignore storage errors in private mode.
     }
-    setActiveTab('login');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
 
-  const buildReturnToUrl = (): string => {
-    const params = new URLSearchParams();
-    params.set('tab', returnState.tab);
-    if (returnState.category && returnState.category !== 'All') {
-      params.set('cat', returnState.category);
+    const targetConnected =
+      targetProvider === 'instamart' ? isInstamartConnected : isZeptoConnected;
+    if (options?.forceAccountView || (targetConnected && !options?.resumeCheckoutProvider)) {
+      setActiveTab('login');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
     }
-    if (returnState.q.trim()) {
-      params.set('q', returnState.q.trim());
+
+    try {
+      setStartingStoreSignIn(true);
+      const res = await api.startOAuth(targetProvider, {
+        returnTo: buildReturnToUrl(nextReturn),
+      });
+      if (res.mode === 'ready' && res.authorizationUrl) {
+        window.location.assign(res.authorizationUrl);
+        return;
+      }
+      showToast(
+        res.error || `Could not open ${getStoreTheme(targetProvider).shortLabel} sign-in page.`,
+        'error',
+      );
+      setActiveTab('login');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Unable to start store sign-in.',
+        'error',
+      );
+      setActiveTab('login');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } finally {
+      setStartingStoreSignIn(false);
     }
-    if (returnState.resumeCheckoutProvider) {
-      params.set('resumeCheckout', returnState.resumeCheckoutProvider);
-    }
-    return `/?${params.toString()}`;
   };
 
   const completeReturnAfterLogin = async () => {
@@ -165,11 +215,18 @@ export function App() {
     if (tabParam === 'cart' || tabParam === 'log' || tabParam === 'shop' || tabParam === 'login') {
       setActiveTab(tabParam);
     }
-    if (resumeCheckout === 'zepto' || resumeCheckout === 'blinkit') {
+    if (resumeCheckout === 'zepto' || resumeCheckout === 'instamart' || resumeCheckout === 'blinkit') {
       setPendingResumeCheckout(resumeCheckout);
     }
     if (connected) {
-      showToast(`${connected === 'zepto' ? 'Zepto' : connected} connected via OAuth 2.1! Loading current prices…`, 'success');
+      showToast(
+        `${connected === 'zepto' ? 'Zepto' : connected === 'instamart' ? 'Swiggy Instamart' : connected} connected! Loading live prices…`,
+        'success',
+      );
+      setExtraGroups([]);
+      setLoadedPage(0);
+      setHasMorePages(null);
+      queryClient.removeQueries({ queryKey: ['catalog'] });
       void queryClient.invalidateQueries({ queryKey: ['connections'] });
       void queryClient.invalidateQueries({ queryKey: ['catalog'] });
       void queryClient.invalidateQueries({ queryKey: ['cart'] });
@@ -196,13 +253,26 @@ export function App() {
   }, [searchInput]);
 
   // Queries
+  const authQuery = useQuery({
+    queryKey: ['auth-me'],
+    queryFn: () => api.getAuthMe(),
+  });
+  const authUser: AuthUser | null = authQuery.data?.user ?? null;
+
   const locationsQuery = useQuery({
-    queryKey: ['locations'],
-    queryFn: () => api.getLocations(),
+    queryKey: ['locations', activeProvider],
+    queryFn: () => api.getLocations(activeProvider),
   });
 
+  const connectionsQuery = useQuery({
+    queryKey: ['connections'],
+    queryFn: () => api.getConnections(),
+  });
+  const activeConnectedForQuery =
+    (connectionsQuery.data ?? []).find((c) => c.provider === activeProvider)?.status === 'connected';
+
   const catalogQuery = useQuery({
-    queryKey: ['catalog', debouncedQuery, activeCategory, activeStore, sortBy],
+    queryKey: ['catalog', debouncedQuery, activeCategory, activeStore, sortBy, activeConnectedForQuery],
     queryFn: () =>
       api.getCatalog({
         q: debouncedQuery,
@@ -211,37 +281,41 @@ export function App() {
         sort: sortBy,
         page: 0,
       }),
-    staleTime: 5 * 60_000,
+    // Never serve stale 5-minute guest cache after the user signs in to a live store.
+    staleTime: activeConnectedForQuery ? 30_000 : 5 * 60_000,
+    refetchOnWindowFocus: activeConnectedForQuery,
   });
 
-  // Reset paginated extras whenever filters change
+  // Reset paginated extras whenever filters or store connection state change
   useEffect(() => {
     setExtraGroups([]);
     setLoadedPage(0);
     setHasMorePages(null);
-  }, [debouncedQuery, activeCategory, activeStore, sortBy]);
+  }, [debouncedQuery, activeCategory, activeStore, sortBy, activeConnectedForQuery]);
 
   // Capture category list & counts whenever page 0 completes
   useEffect(() => {
     const data = catalogQuery.data;
     if (!data) return;
+    const storeKey: ProviderId = activeProvider;
     if (data.categories.length > 0) {
-      setKnownCategories((prev) => Array.from(new Set([...data.categories, ...prev])));
+      setKnownCategoriesByStore((prev) => ({
+        ...prev,
+        [storeKey]: Array.from(new Set([...data.categories, ...(prev[storeKey] ?? [])])),
+      }));
     }
     if (activeCategory === 'All' && !debouncedQuery && data.meta?.categoryCounts) {
-      setAllCategoryCounts(data.meta.categoryCounts);
+      setAllCategoryCountsByStore((prev) => ({
+        ...prev,
+        [storeKey]: data.meta?.categoryCounts ?? {},
+      }));
     }
     setHasMorePages((prev) => (prev === null ? Boolean(data.meta?.hasMore) : prev));
-  }, [catalogQuery.data, activeCategory, debouncedQuery]);
+  }, [catalogQuery.data, activeCategory, debouncedQuery, activeProvider]);
 
   const cartQuery = useQuery({
     queryKey: ['cart'],
     queryFn: () => api.getCart(),
-  });
-
-  const connectionsQuery = useQuery({
-    queryKey: ['connections'],
-    queryFn: () => api.getConnections(),
   });
 
   const auditLogsQuery = useQuery({
@@ -299,18 +373,22 @@ export function App() {
     return map;
   }, [cartQuery.data]);
 
+  const storeBaseCategories = useMemo(
+    () => getProviderCategories(activeProvider),
+    [activeProvider],
+  );
+
   const categories = useMemo(() => {
+    const known = knownCategoriesByStore[activeProvider] ?? [];
     const merged = Array.from(
-      new Set([...CATALOG_CATEGORIES, ...knownCategories, ...(catalogQuery.data?.categories ?? [])]),
+      new Set([...storeBaseCategories, ...known, ...(catalogQuery.data?.categories ?? [])]),
     ).filter(Boolean);
     const hasBuyAgain = merged.includes(BUY_AGAIN_CATEGORY);
     const extras = merged.filter(
-      (c) =>
-        c !== BUY_AGAIN_CATEGORY &&
-        !CATALOG_CATEGORIES.includes(c as (typeof CATALOG_CATEGORIES)[number]),
+      (c) => c !== BUY_AGAIN_CATEGORY && !storeBaseCategories.includes(c),
     );
-    return ['All', ...(hasBuyAgain ? [BUY_AGAIN_CATEGORY] : []), ...CATALOG_CATEGORIES, ...extras];
-  }, [knownCategories, catalogQuery.data?.categories]);
+    return ['All', ...(hasBuyAgain ? [BUY_AGAIN_CATEGORY] : []), ...storeBaseCategories, ...extras];
+  }, [storeBaseCategories, knownCategoriesByStore, activeProvider, catalogQuery.data?.categories]);
 
   const defaultLocation = useMemo(() => {
     const locs = locationsQuery.data ?? [];
@@ -335,30 +413,48 @@ export function App() {
     () => (connectionsQuery.data ?? []).find((c) => c.provider === 'zepto') ?? null,
     [connectionsQuery.data],
   );
+  const instamartConnection = useMemo(
+    () => (connectionsQuery.data ?? []).find((c) => c.provider === 'instamart') ?? null,
+    [connectionsQuery.data],
+  );
+  const activeConnection = activeProvider === 'instamart' ? instamartConnection : zeptoConnection;
   const isZeptoConnected = zeptoConnection?.status === 'connected';
-  const isZeptoExpired = zeptoConnection?.status === 'expired';
+  const isInstamartConnected = instamartConnection?.status === 'connected';
+  const isStoreConnected = activeProvider === 'instamart' ? isInstamartConnected : isZeptoConnected;
+  const isStoreExpired = activeConnection?.status === 'expired';
 
   // If returning from Checkout Login Gate, auto-open SyncApprovalModal once cart & connection are fresh.
   useEffect(() => {
-    if (!pendingResumeCheckout || !isZeptoConnected) return;
+    if (!pendingResumeCheckout) return;
+    const isTargetConnected =
+      pendingResumeCheckout === 'instamart' ? isInstamartConnected : isZeptoConnected;
+    if (!isTargetConnected) return;
     const targetGroup = storeCartGroups.find((g) => g.provider === pendingResumeCheckout);
     if (targetGroup && targetGroup.items.length > 0) {
       setSyncModalGroup(targetGroup);
       setPendingResumeCheckout(null);
     }
-  }, [pendingResumeCheckout, isZeptoConnected, storeCartGroups]);
+  }, [pendingResumeCheckout, isZeptoConnected, isInstamartConnected, storeCartGroups]);
 
-  // If the server returns 401 / ZEPTO_REAUTH_REQUIRED (refresh token expired/revoked), route to LoginView.
+  // If the server returns 401 / *_REAUTH_REQUIRED (refresh token expired/revoked), route to LoginView.
   useEffect(() => {
     const err = catalogQuery.error;
-    if (err instanceof ApiError && (err.status === 401 || err.code === 'ZEPTO_REAUTH_REQUIRED')) {
+    if (
+      err instanceof ApiError &&
+      (err.status === 401 ||
+        err.code === 'ZEPTO_REAUTH_REQUIRED' ||
+        err.code === 'INSTAMART_REAUTH_REQUIRED')
+    ) {
       void queryClient.invalidateQueries({ queryKey: ['connections'] });
       if (activeTab !== 'login') {
-        showToast('Your Zepto session expired — please sign in again with OTP.', 'warning');
-        openLoginScreen();
+        showToast(
+          `Your ${activeProvider === 'instamart' ? 'Swiggy Instamart' : 'Zepto'} session expired — please sign in again.`,
+          'warning',
+        );
+        void openLoginScreen({ forceAccountView: true });
       }
     }
-  }, [catalogQuery.error, queryClient, showToast, activeTab]);
+  }, [catalogQuery.error, queryClient, showToast, activeTab, activeProvider]);
 
   const visibleAuditLogs = useMemo(
     () =>
@@ -387,37 +483,37 @@ export function App() {
   };
 
   const handleSelectDefaultLocation = async (id: string) => {
-    const res = await api.setDefaultLocation(id);
+    const res = await api.setDefaultLocation(id, activeProvider);
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['locations'] }),
       queryClient.invalidateQueries({ queryKey: ['catalog'] }),
     ]);
     showToast(
-      res.zeptoSync?.message ?? 'Delivery pincode updated',
+      res.zeptoSync?.message ?? `${theme.shortLabel} delivery pincode updated`,
       res.zeptoSync?.pincodeMismatch ? 'warning' : 'success',
     );
   };
 
   const handleCreateLocation = async (input: CreateLocationInput) => {
-    const res = await api.createLocation(input);
+    const res = await api.createLocation({ ...input, provider: activeProvider });
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['locations'] }),
       queryClient.invalidateQueries({ queryKey: ['catalog'] }),
     ]);
     showToast(
-      res.zeptoSync?.message ?? `Saved ${input.label} (${input.pincode})`,
+      res.zeptoSync?.message ?? `Saved ${input.label} (${input.pincode}) for ${theme.shortLabel}`,
       res.zeptoSync?.pincodeMismatch ? 'warning' : 'success',
     );
   };
 
   const handleUpdateLocation = async (id: string, input: CreateLocationInput) => {
-    const res = await api.updateLocation(id, input);
+    const res = await api.updateLocation(id, { ...input, provider: activeProvider });
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['locations'] }),
       queryClient.invalidateQueries({ queryKey: ['catalog'] }),
     ]);
     showToast(
-      res.zeptoSync?.message ?? `Updated ${input.label} (${input.pincode})`,
+      res.zeptoSync?.message ?? `Updated ${input.label} (${input.pincode}) for ${theme.shortLabel}`,
       res.zeptoSync?.pincodeMismatch ? 'warning' : 'success',
     );
   };
@@ -456,19 +552,10 @@ export function App() {
       seen.add(g.canonicalGroupId);
       merged.push(g);
     }
-    switch (sortBy) {
-      case 'lowest_price':
-        return [...merged].sort((a, b) => a.bestOffer.sellingPrice - b.bestOffer.sellingPrice);
-      case 'unit_price':
-        return [...merged].sort((a, b) => a.unitPriceBest.price - b.unitPriceBest.price);
-      case 'fastest_eta':
-        return [...merged].sort((a, b) => a.bestOffer.etaMinutes - b.bestOffer.etaMinutes);
-      case 'discount':
-        return [...merged].sort((a, b) => b.bestOffer.discountPct - a.bestOffer.discountPct);
-      default:
-        return merged;
-    }
-  }, [catalogQuery.data?.groups, extraGroups, sortBy]);
+    return [...merged].sort((a, b) => a.bestOffer.sellingPrice - b.bestOffer.sellingPrice);
+  }, [catalogQuery.data?.groups, extraGroups]);
+
+  const allCategoryCounts = allCategoryCountsByStore[activeProvider] ?? {};
 
   const displayCategoryCounts = useMemo(() => {
     if (activeCategory === 'All' && !debouncedQuery) {
@@ -493,7 +580,7 @@ export function App() {
       list.push(g);
       byCat.set(g.category, list);
     }
-    const order = [BUY_AGAIN_CATEGORY, ...CATALOG_CATEGORIES];
+    const order = [BUY_AGAIN_CATEGORY, ...storeBaseCategories];
     const sections: Array<{ category: string; items: ProductGroup[] }> = [];
     for (const cat of order) {
       const items = byCat.get(cat);
@@ -506,7 +593,7 @@ export function App() {
       if (items.length > 0) sections.push({ category: cat, items });
     }
     return sections;
-  }, [activeCategory, debouncedQuery, groups]);
+  }, [activeCategory, debouncedQuery, groups, storeBaseCategories]);
 
   const handleLoadMore = async () => {
     if (loadingMore || !hasMorePages) return;
@@ -543,6 +630,28 @@ export function App() {
     setActiveTab('cart');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
+
+  const shouldShowAuthGate =
+    showAccountAuth || (authQuery.isFetched && !authUser && activeTab !== 'login');
+
+  if (shouldShowAuthGate) {
+    return (
+      <ShopWithUsAuthView
+        initialScreen={accountAuthScreen}
+        onAuthenticated={async (user) => {
+          setShowAccountAuth(false);
+          await Promise.all([
+            queryClient.invalidateQueries({ queryKey: ['auth-me'] }),
+            queryClient.invalidateQueries({ queryKey: ['locations'] }),
+            queryClient.invalidateQueries({ queryKey: ['connections'] }),
+            queryClient.invalidateQueries({ queryKey: ['catalog'] }),
+            queryClient.invalidateQueries({ queryKey: ['cart'] }),
+          ]);
+          showToast(`Welcome, ${user.fullName}!`, 'success');
+        }}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#F6F2FA] text-[#1C1026]">
@@ -590,7 +699,7 @@ export function App() {
               </div>
             </div>
 
-            {/* Right side: ETA pill (desktop) + Login/Account button + Cart button */}
+            {/* Right side: Store delivery ETA pill (desktop) + Connected/Sign In button + Cart button */}
             <div className="flex shrink-0 items-center gap-2">
               <div
                 style={{
@@ -600,42 +709,53 @@ export function App() {
                 className="hidden items-center gap-1 rounded-full px-3 py-1.5 text-xs font-extrabold sm:inline-flex"
               >
                 <Zap className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                10 min live delivery
+                {PROVIDER_META[activeProvider].baseEtaMinutes} min delivery
               </div>
 
-              <button
-                type="button"
-                onClick={() => openLoginScreen()}
-                aria-label={isZeptoConnected ? 'Account' : 'Login'}
-                aria-current={activeTab === 'login' ? 'page' : undefined}
-                style={{
-                  backgroundColor: activeTab === 'login' ? '#FFFFFF' : theme.headerChipBg,
-                  color: activeTab === 'login' ? '#4B0C80' : theme.headerText,
-                }}
-                className="relative inline-flex h-[44px] items-center justify-center gap-1.5 rounded-xl px-2.5 text-xs font-extrabold transition hover:brightness-95 active:scale-95 sm:px-3"
-              >
-                {isZeptoConnected ? (
-                  <>
-                    <UserCheck className="h-4.5 w-4.5 shrink-0" aria-hidden="true" />
-                    <span className="hidden sm:inline">Account</span>
-                    <span
-                      aria-hidden="true"
-                      className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-emerald-400 ring-2 ring-[#4B0C80]"
-                    />
-                  </>
-                ) : (
-                  <>
-                    <User className="h-4.5 w-4.5 shrink-0" aria-hidden="true" />
-                    <span>{isZeptoExpired ? 'Re-login' : 'Login'}</span>
-                    {isZeptoExpired && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-400 ring-2 ring-[#4B0C80]"
-                      />
-                    )}
-                  </>
-                )}
-              </button>
+              {authUser ? (
+                <div
+                  style={{
+                    backgroundColor: theme.headerChipBg,
+                    color: theme.headerText,
+                  }}
+                  className="inline-flex h-[44px] items-center gap-2 rounded-xl px-3 text-xs font-extrabold"
+                >
+                  <span className="whitespace-nowrap">{authUser.fullName}</span>
+                  <span aria-hidden="true" className="h-3.5 w-px bg-white/30" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void api.logout().then(async () => {
+                        setAccountAuthScreen('signin');
+                        setShowAccountAuth(true);
+                        await queryClient.invalidateQueries({ queryKey: ['auth-me'] });
+                        showToast('Signed out of ShopWithUs', 'info');
+                      });
+                    }}
+                    className="whitespace-nowrap underline-offset-2 transition hover:underline"
+                  >
+                    Sign out
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountAuthScreen('signup');
+                    setShowAccountAuth(true);
+                  }}
+                  title="ShopWithUs Account"
+                  aria-label="ShopWithUs Account"
+                  style={{
+                    backgroundColor: theme.headerChipBg,
+                    color: theme.headerText,
+                  }}
+                  className="inline-flex h-[44px] items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-extrabold transition hover:brightness-95 active:scale-95"
+                >
+                  <User className="h-4 w-4 shrink-0 sm:hidden" aria-hidden="true" />
+                  <span className="hidden whitespace-nowrap sm:inline">Account</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -705,7 +825,12 @@ export function App() {
                       <button
                         key={pill.id}
                         type="button"
-                        onClick={() => setActiveStore(pill.id)}
+                        onClick={() => {
+                          if (activeStore !== pill.id) {
+                            setActiveStore(pill.id);
+                            setActiveCategory('All');
+                          }
+                        }}
                         aria-pressed={selected}
                         style={
                           selected
@@ -766,66 +891,28 @@ export function App() {
                 <div className="flex flex-wrap items-center gap-2">
                   <p className="text-xs font-semibold text-[#5A626D]">
                     {catalogQuery.isLoading
-                      ? 'Loading live catalog across all 14 categories…'
+                      ? `Loading live catalog across all ${storeBaseCategories.length} categories…`
                       : activeCategory === 'All' && !debouncedQuery && categorizedSections.length > 0
                         ? `${groups.length} ${groups.length === 1 ? 'product' : 'products'} across ${categorizedSections.length} categories`
                         : `${groups.length} ${groups.length === 1 ? 'product' : 'products'}`}
                   </p>
-                  {catalogQuery.data?.meta?.zeptoLive && (
+                  {catalogQuery.data?.meta?.zeptoLive ? (
                     <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10.5px] font-bold text-emerald-800">
                       <span className="h-1.5 w-1.5 rounded-full bg-emerald-600" aria-hidden="true" />
                       Live
                     </span>
-                  )}
-                </div>
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#5A626D] sm:hidden">
-                  <SlidersHorizontal className="h-3 w-3" aria-hidden="true" />
-                  Sort
-                </span>
-              </div>
-
-              <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto">
-                {SORT_OPTIONS.map((opt) => {
-                  const selected = sortBy === opt.id;
-                  return (
+                  ) : !isStoreConnected ? (
                     <button
-                      key={opt.id}
                       type="button"
-                      onClick={() => setSortBy(opt.id)}
-                      aria-pressed={selected}
-                      className={`min-h-[36px] shrink-0 rounded-full border px-3 text-[11.5px] font-bold transition ${
-                        selected
-                          ? 'border-[#4B0C80] bg-[#4B0C80] text-white'
-                          : 'border-[#E2D9EE] bg-white text-[#605668] hover:bg-[#F5EEFF]'
-                      }`}
+                      onClick={() => void openLoginScreen()}
+                      className="inline-flex items-center gap-1 rounded-full border border-[#D8C5EC] bg-white px-2.5 py-0.5 text-[10.5px] font-bold text-[#4B0C80] transition hover:bg-[#F5EEFF]"
                     >
-                      {opt.label}
+                      Sign in for live prices &amp; stock
                     </button>
-                  );
-                })}
+                  ) : null}
+                </div>
               </div>
             </div>
-
-            {/* Guest mode banner */}
-            {!isZeptoConnected && (
-              <div className="mx-3 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#D8C5EC] bg-white px-3.5 py-2.5 shadow-sm sm:mx-4">
-                <div className="min-w-0">
-                  <p className="text-xs font-extrabold text-[#3C006B]">
-                    Sign in with Zepto for live prices &amp; stock
-                  </p>
-                  <p className="text-[11px] text-[#5B5266]">
-                    Browse popular items now — sign in anytime or at checkout for real-time store availability.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => openLoginScreen()}
-                  className="shrink-0 rounded-lg bg-[#EF1362] px-3.5 py-2 text-xs font-extrabold text-white shadow-sm transition hover:brightness-95 active:scale-95"
-                >
-                  Sign in
-                </button>
-              </div>
-            )}
 
             {/* Pincode mismatch warning (user pincode always takes precedence) */}
             {catalogQuery.data?.meta?.pincodeMismatch && catalogQuery.data?.meta?.pincodeMessage && (
@@ -1043,49 +1130,54 @@ export function App() {
         {/* LOGIN / ACCOUNT VIEW */}
         {activeTab === 'login' && (
           <LoginView
-            connection={zeptoConnection}
+            provider={activeProvider}
+            connection={activeConnection}
             isLoading={connectionsQuery.isLoading}
             onBackToShop={() => {
               setActiveTab(returnState.tab || 'shop');
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
             onStartOAuth={async (mobileNumber) => {
-              const res = await api.startOAuth('zepto', {
-                mobileNumber,
+              const storeLabel = activeProvider === 'instamart' ? 'Swiggy Instamart' : 'Zepto';
+              const res = await api.startOAuth(activeProvider, {
+                ...(mobileNumber ? { mobileNumber } : {}),
                 returnTo: buildReturnToUrl(),
               });
               showToast(
                 res.mode === 'ready'
                   ? res.callbackMode === 'auto'
-                    ? 'Opened Zepto OTP login — you will return automatically after OTP'
-                    : 'Opened Zepto OTP login — paste redirected URL in Step 2'
-                  : res.error || 'Could not start Zepto OAuth',
+                    ? `Opened ${storeLabel} sign-in — you will return automatically`
+                    : `Opened ${storeLabel} sign-in — paste redirected URL to finish`
+                  : res.error || `Could not start ${storeLabel} sign-in`,
                 res.mode === 'ready' ? 'success' : 'warning',
               );
               return res;
             }}
             onCheckConnected={async () => {
+              const storeLabel = activeProvider === 'instamart' ? 'Swiggy Instamart' : 'Zepto';
               const refreshed = await connectionsQuery.refetch();
-              const zepto = (refreshed.data ?? []).find((c) => c.provider === 'zepto');
-              if (zepto?.status === 'connected') {
+              const conn = (refreshed.data ?? []).find((c) => c.provider === activeProvider);
+              if (conn?.status === 'connected') {
                 await completeReturnAfterLogin();
-                showToast('Signed in and synced with Zepto OAuth!', 'success');
+                showToast(`Signed in to ${storeLabel}!`, 'success');
               }
             }}
             onCompleteManualOAuth={async (callbackUrl, mobileNumber) => {
-              await api.completeManualOAuthCallback('zepto', callbackUrl, mobileNumber);
+              const storeLabel = activeProvider === 'instamart' ? 'Swiggy Instamart' : 'Zepto';
+              await api.completeManualOAuthCallback(activeProvider, callbackUrl, mobileNumber);
               await completeReturnAfterLogin();
-              showToast('Signed in and synced with Zepto OAuth!', 'success');
+              showToast(`Signed in to ${storeLabel}!`, 'success');
             }}
             onLogout={async () => {
-              await api.revokeConnection('zepto');
+              const storeLabel = activeProvider === 'instamart' ? 'Swiggy Instamart' : 'Zepto';
+              await api.revokeConnection(activeProvider);
               await Promise.all([
                 queryClient.invalidateQueries({ queryKey: ['connections'] }),
                 queryClient.invalidateQueries({ queryKey: ['catalog'] }),
                 queryClient.invalidateQueries({ queryKey: ['cart'] }),
                 queryClient.invalidateQueries({ queryKey: ['audit-logs'] }),
               ]);
-              showToast('Logged out of Zepto', 'info');
+              showToast(`Signed out of ${storeLabel}`, 'info');
             }}
           />
         )}
@@ -1159,6 +1251,7 @@ export function App() {
 
       <LocationSheet
         isOpen={locationSheetOpen}
+        providerName={theme.shortLabel}
         locations={locationsQuery.data ?? []}
         onClose={() => setLocationSheetOpen(false)}
         onSelectDefault={handleSelectDefaultLocation}
@@ -1173,6 +1266,25 @@ export function App() {
         onClose={() => setSyncModalGroup(null)}
         onSyncFinished={handleSyncFinished}
       />
+
+      {authUser && (
+        <AccountSecurityModal
+          isOpen={accountModalOpen}
+          user={authUser}
+          onClose={() => setAccountModalOpen(false)}
+          onUserUpdated={() => {
+            void queryClient.invalidateQueries({ queryKey: ['auth-me'] });
+          }}
+          onSignOut={async () => {
+            await api.logout();
+            setAccountModalOpen(false);
+            setAccountAuthScreen('signin');
+            setShowAccountAuth(true);
+            await queryClient.invalidateQueries({ queryKey: ['auth-me'] });
+            showToast('Signed out of ShopWithUs', 'info');
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -63,10 +63,10 @@ export function CartSyncView({
           <ShoppingBag className="h-8 w-8" aria-hidden="true" />
         </div>
         <h2 className="font-display mt-4 text-lg font-extrabold text-[#181818]">
-          Your draft carts are empty
+          Your cart is empty
         </h2>
         <p className="mt-1.5 text-sm text-[#5A626D]">
-          Add live items from Zepto to review fees, savings, and sync straight to your Zepto cart.
+          Add items from Zepto or Instamart to review totals and place your order.
         </p>
         <button
           type="button"
@@ -107,6 +107,15 @@ export function CartSyncView({
                   (i) => !i.externalMeta?.productVariantId || !i.externalMeta?.storeProductId,
                 ).length
               : 0;
+          const snapshotMatches =
+            Boolean(group.remoteCartSnapshot) &&
+            group.remoteCartSnapshot!.items.length === group.items.length &&
+            group.remoteCartSnapshot!.items.every((ri) =>
+              group.items.some((di) => di.externalSkuId === ri.externalSkuId && di.qty === ri.qty),
+            );
+          const verifiedTotal = snapshotMatches
+            ? group.remoteCartSnapshot!.bill.grandTotal
+            : null;
 
           return (
             <section
@@ -195,13 +204,11 @@ export function CartSyncView({
                 <div className="min-w-0 flex-1 leading-snug">
                   {isDeepLink ? (
                     <span>
-                      <strong>Deep-link checklist handoff</strong> — Blinkit has no public
-                      write-cart API.
+                      <strong>Checklist handoff</strong> — open items directly in Blinkit to complete checkout.
                     </span>
                   ) : (
                     <span>
-                      <strong>MCP Cart Sync ready</strong> — explicit approval required before
-                      writing.
+                      <strong>Ready to checkout</strong> — review your final bill before paying.
                     </span>
                   )}
                 </div>
@@ -211,8 +218,8 @@ export function CartSyncView({
               {legacyItemCount > 0 && (
                 <div className="flex items-start justify-between gap-2 border-b border-amber-200 bg-amber-50 px-3.5 py-2 text-[11.5px] text-amber-950">
                   <p className="leading-snug">
-                    <strong>{legacyItemCount} item{legacyItemCount === 1 ? '' : 's'} missing live IDs:</strong>{' '}
-                    Clear this draft cart and re-add items from the live Zepto catalog before syncing.
+                    <strong>{legacyItemCount} item{legacyItemCount === 1 ? '' : 's'} need refreshing:</strong>{' '}
+                    Clear your cart and re-add items from the store catalog before checking out.
                   </p>
                   <button
                     type="button"
@@ -333,44 +340,23 @@ export function CartSyncView({
                     </dd>
                   </div>
                   <div className="flex justify-between">
-                    <dt>Handling Fee</dt>
+                    <dt>Delivery, handling &amp; taxes</dt>
                     <dd className="tabular-nums font-semibold text-[#181818]">
-                      {formatINR(bill.handlingFee)}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between">
-                    <dt>Delivery Fee</dt>
-                    <dd className="tabular-nums font-semibold text-[#181818]">
-                      {bill.deliveryFee === 0 ? (
-                        <span className="font-extrabold text-emerald-700">FREE</span>
+                      {verifiedTotal !== null ? (
+                        formatINR(Math.max(0, verifiedTotal - bill.itemTotal))
                       ) : (
-                        formatINR(bill.deliveryFee)
+                        <span className="font-medium text-[#5A626D]">Confirmed at checkout</span>
                       )}
-                    </dd>
-                  </div>
-                  {bill.smallCartFee > 0 && (
-                    <div className="flex justify-between">
-                      <dt className="inline-flex items-center gap-1">
-                        Small Cart Fee
-                        <Info className="h-3 w-3 text-[#767E8A]" aria-hidden="true" />
-                      </dt>
-                      <dd className="tabular-nums font-semibold text-[#181818]">
-                        {formatINR(bill.smallCartFee)}
-                      </dd>
-                    </div>
-                  )}
-                  <div className="flex justify-between">
-                    <dt>GST Est. (18% on fees)</dt>
-                    <dd className="tabular-nums font-semibold text-[#181818]">
-                      {formatINR(bill.gstEstimate)}
                     </dd>
                   </div>
                 </dl>
 
                 <div className="mt-2.5 flex items-center justify-between border-t border-[#E2E8F0] pt-2.5">
-                  <span className="font-display text-sm font-extrabold text-[#181818]">To Pay</span>
+                  <span className="font-display text-sm font-extrabold text-[#181818]">
+                    {verifiedTotal !== null ? 'To Pay' : 'Items Subtotal'}
+                  </span>
                   <span className="font-display tabular-nums text-[17px] font-extrabold text-[#181818]">
-                    {formatINR(bill.grandTotal)}
+                    {formatINR(verifiedTotal ?? bill.itemTotal)}
                   </span>
                 </div>
 

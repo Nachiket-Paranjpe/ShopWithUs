@@ -36,7 +36,7 @@ function escapeXml(str: string): string {
     .replace(/'/g, '&apos;');
 }
 
-function pickShapeSvg(nameLower: string, category: (typeof CATALOG_CATEGORIES)[number], accent: string): string {
+function pickShapeSvg(nameLower: string, category: string, accent: string): string {
   // Produce shapes
   if (nameLower.includes('tomato') || nameLower.includes('apple') || nameLower.includes('pomegranate') || nameLower.includes('orange')) {
     return `
@@ -93,7 +93,12 @@ function pickShapeSvg(nameLower: string, category: (typeof CATALOG_CATEGORIES)[n
       <line x1="120" y1="64" x2="120" y2="156" stroke="#FEF3C7" stroke-width="2" opacity="0.4"/>
     `;
   }
-  if (category === 'Masala & Dry Fruits' || category === 'Atta, Rice, Oil & Dals') {
+  if (
+    category === 'Masala & Dry Fruits' ||
+    category === 'Atta, Rice, Oil & Dals' ||
+    category === 'Spices, Nuts & Seeds' ||
+    category === 'Grains, Pulses & Oils'
+  ) {
     return `
       <path d="M84 82 L156 82 L162 154 L78 154 Z" fill="#FFFFFF" stroke="${accent}" stroke-width="4" stroke-linejoin="round"/>
       <path d="M92 82 L84 62 L156 62 L148 82" fill="${accent}" opacity="0.22" stroke="${accent}" stroke-width="3"/>
@@ -113,7 +118,7 @@ export function renderSkuArtSvg(params: {
   name: string;
   brand: string;
   packSize: string;
-  category: (typeof CATALOG_CATEGORIES)[number];
+  category: string;
 }): string {
   const idx = hashString(params.sku) % PALETTES.length;
   const palette = PALETTES[idx];

@@ -34,6 +34,7 @@ const ENABLE_MAPPLS_PICKER = false;
 
 interface LocationSheetProps {
   isOpen: boolean;
+  providerName?: string;
   locations: LocationItem[];
   onClose: () => void;
   onSelectDefault: (id: string) => Promise<void>;
@@ -59,6 +60,7 @@ function parseCityStateFromDisplay(displayName: string): { city: string; state: 
 
 export function LocationSheet({
   isOpen,
+  providerName,
   locations,
   onClose,
   onSelectDefault,
@@ -339,6 +341,11 @@ export function LocationSheet({
       setFormError('Enter your Building / Society name.');
       return;
     }
+    const normalizedMobile = contactNumber.trim().replace(/^\+91/, '');
+    if (!/^[6-9]\d{9}$/.test(normalizedMobile)) {
+      setFormError('Enter a valid 10-digit Indian mobile number to attach this address.');
+      return;
+    }
 
     const fullAddress = [
       flatDetails.trim(),
@@ -363,7 +370,7 @@ export function LocationSheet({
       pincode: pincode.trim(),
       fullAddress,
       contactName: contactName.trim() || null,
-      contactNumber: contactNumber.trim() || null,
+      contactNumber: normalizedMobile,
       lat: coords?.lat ?? null,
       lng: coords?.lng ?? null,
       isDefault: true,
@@ -407,7 +414,7 @@ export function LocationSheet({
         aria-labelledby="location-sheet-title"
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
-        className="animate-sheet-up flex max-h-[92vh] w-full max-w-lg flex-col overflow-hidden rounded-t-[20px] bg-white shadow-2xl sm:rounded-[20px]"
+        className="animate-sheet-up flex max-h-[95vh] w-full max-w-[580px] flex-col overflow-hidden rounded-t-[20px] bg-white shadow-2xl sm:min-h-[560px] sm:rounded-[20px]"
       >
         <div className="flex justify-center pt-2.5 sm:hidden" aria-hidden="true">
           <span className="h-1 w-10 rounded-full bg-slate-300" />
@@ -419,7 +426,7 @@ export function LocationSheet({
               id="location-sheet-title"
               className="font-display text-[17px] font-extrabold text-[#181818]"
             >
-              Delivery Address
+              {providerName ? `${providerName} Delivery Address` : 'Delivery Address'}
             </h2>
             <p className="text-xs text-[#5A626D]">
               Delivery uses your exact postal address — map is a guide to drop a pin
@@ -690,8 +697,9 @@ export function LocationSheet({
                     onChange={(e) =>
                       setContactNumber(e.target.value.replace(/[^\d+]/g, '').slice(0, 13))
                     }
-                    placeholder="10-digit Mobile (optional)"
-                    aria-label="Recipient mobile number"
+                    placeholder="10-digit Mobile *"
+                    required
+                    aria-label="Mobile number attached to this address"
                     className="tabular-nums min-h-[42px] w-full rounded-lg border border-[#D4D9DF] bg-white px-3 text-xs text-[#181818]"
                   />
                 </div>

@@ -17,15 +17,17 @@ import {
 } from '@quicksync/shared';
 import type { AppSessionRecord } from './authSession.js';
 import type {
+  AppUserRecord,
   DbStore,
   LocationInput,
   OAuthSessionRecord,
+  OtpChallengeRecord,
   PublicPriceSnapshot,
   RefreshLockHandle,
   WipeResult,
 } from './dbStore.js';
 
-const PROVIDERS: ProviderId[] = ['zepto', 'blinkit'];
+const PROVIDERS: ProviderId[] = ['zepto', 'instamart', 'blinkit'];
 const PUBLIC_PRICE_TTL_SEC = 12 * 60 * 60; // 12 hours
 
 function isConflictOrNotFound(err: unknown, code: 404 | 409 | 412): boolean {
@@ -350,9 +352,314 @@ export class CosmosDbStore implements DbStore {
     }
   }
 
+  // ---- App Users & OTP Challenges ----
+
+  async getAppUserById(userId: string): Promise<AppUserRecord | null> {
+    try {
+      const id = `app_user:${userId}`;
+      const { resource } = await this.sessionsLookup.item(id, id).read<Record<string, unknown>>();
+      if (!resource || resource.type !== 'app_user') return null;
+      return {
+        id: String(resource.user_id),
+        mobile: String(resource.mobile),
+        fullName: String(resource.full_name),
+        passwordHash: (resource.password_hash as string | null) ?? null,
+        authMode: resource.auth_mode === 'otp' ? 'otp' : 'password',
+        mobileVerified: Boolean(resource.mobile_verified),
+        twoFactorEnabled: Boolean(resource.totp_enabled),
+        totpEnabled: Boolean(resource.totp_enabled),
+        totpSecretEncrypted: (resource.totp_secret_encrypted as string | null) ?? null,
+        backupCodesJson: (resource.backup_codes_json as string | null) ?? null,
+        failedLoginAttempts: Number(resource.failed_login_attempts ?? 0),
+        lockedUntil: (resource.locked_until as string | null) ?? null,
+        createdAt: String(resource.created_at),
+        updatedAt: String(resource.updated_at),
+      };
+    } catch (err) {
+      if (isConflictOrNotFound(err, 404)) return null;
+      throw err;
+    }
+  }
+
+  async getAppUserByMobile(mobile: string): Promise<AppUserRecord | null> {
+    try {
+      const lookupId = `mobile_lookup:${mobile}`;
+      const { resource } = await this.sessionsLookup
+        .item(lookupId, lookupId)
+        .read<{ user_id?: string }>();
+      if (!resource?.user_id) return null;
+      return this.getAppUserById(resource.user_id);
+    } catch (err) {
+      if (isConflictOrNotFound(err, 404)) return null;
+      throw err;
+    }
+  }
+
+  async createAppUser(input: {
+    id: string;
+    mobile: string;
+    fullName: string;
+    passwordHash: string | null;
+    authMode: 'password' | 'otp';
+    mobileVerified: boolean;
+  }): Promise<AppUserRecord> {
+    const now = new Date().toISOString();
+    await this.userData.items.upsert({
+      id: `user:${input.id}`,
+      user_id: input.id,
+      type: 'user',
+      display_label: input.fullName,
+      created_at: now,
+      last_seen_at: now,
+    });
+    await this.ensureDefaultConnections(input.id);
+
+    const userDocId = `app_user:${input.id}`;
+    await this.sessionsLookup.items.create({
+      id: userDocId,
+      type: 'app_user',
+      user_id: input.id,
+      mobile: input.mobile,
+      full_name: input.fullName,
+      password_hash: input.passwordHash,
+      auth_mode: input.authMode,
+      mobile_verified: input.mobileVerified,
+      created_at: now,
+      updated_at: now,
+    });
+    await this.sessionsLookup.items.create({
+      id: `mobile_lookup:${input.mobile}`,
+      type: 'mobile_lookup',
+      user_id: input.id,
+      created_at: now,
+    });
+    return {
+      id: input.id,
+      mobile: input.mobile,
+      fullName: input.fullName,
+      passwordHash: input.passwordHash,
+      authMode: input.authMode,
+      mobileVerified: input.mobileVerified,
+      twoFactorEnabled: false,
+      totpEnabled: false,
+      totpSecretEncrypted: null,
+      backupCodesJson: null,
+      failedLoginAttempts: 0,
+      lockedUntil: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  async updateAppUser(
+    userId: string,
+    updates: {
+      fullName?: string;
+      passwordHash?: string | null;
+      authMode?: 'password' | 'otp';
+      mobileVerified?: boolean;
+      totpEnabled?: boolean;
+      totpSecretEncrypted?: string | null;
+      backupCodesJson?: string | null;
+      failedLoginAttempts?: number;
+      lockedUntil?: string | null;
+    },
+  ): Promise<AppUserRecord | null> {
+    const id = `app_user:${userId}`;
+    try {
+      const { resource } = await this.sessionsLookup.item(id, id).read<Record<string, unknown>>();
+      if (!resource || resource.type !== 'app_user') return null;
+      const now = new Date().toISOString();
+      const updated: Record<string, unknown> = {
+        ...resource,
+        full_name: updates.fullName ?? resource.full_name,
+        password_hash:
+          updates.passwordHash !== undefined ? updates.passwordHash : resource.password_hash,
+        auth_mode: updates.authMode ?? resource.auth_mode,
+        mobile_verified:
+          updates.mobileVerified !== undefined ? updates.mobileVerified : resource.mobile_verified,
+        totp_enabled:
+          updates.totpEnabled !== undefined ? updates.totpEnabled : resource.totp_enabled ?? false,
+        totp_secret_encrypted:
+          updates.totpSecretEncrypted !== undefined
+            ? updates.totpSecretEncrypted
+            : resource.totp_secret_encrypted ?? null,
+        backup_codes_json:
+          updates.backupCodesJson !== undefined
+            ? updates.backupCodesJson
+            : resource.backup_codes_json ?? null,
+        failed_login_attempts:
+          updates.failedLoginAttempts !== undefined
+            ? updates.failedLoginAttempts
+            : resource.failed_login_attempts ?? 0,
+        locked_until:
+          updates.lockedUntil !== undefined ? updates.lockedUntil : resource.locked_until ?? null,
+        updated_at: now,
+      };
+      await this.sessionsLookup.item(id, id).replace(updated);
+      return {
+        id: String(updated.user_id),
+        mobile: String(updated.mobile),
+        fullName: String(updated.full_name),
+        passwordHash: (updated.password_hash as string | null) ?? null,
+        authMode: updated.auth_mode === 'otp' ? 'otp' : 'password',
+        mobileVerified: Boolean(updated.mobile_verified),
+        twoFactorEnabled: Boolean(updated.totp_enabled),
+        totpEnabled: Boolean(updated.totp_enabled),
+        totpSecretEncrypted: (updated.totp_secret_encrypted as string | null) ?? null,
+        backupCodesJson: (updated.backup_codes_json as string | null) ?? null,
+        failedLoginAttempts: Number(updated.failed_login_attempts ?? 0),
+        lockedUntil: (updated.locked_until as string | null) ?? null,
+        createdAt: String(updated.created_at),
+        updatedAt: now,
+      };
+    } catch (err) {
+      if (isConflictOrNotFound(err, 404)) return null;
+      throw err;
+    }
+  }
+
+  async saveOtpChallenge(input: Omit<OtpChallengeRecord, 'consumedAt'>): Promise<OtpChallengeRecord> {
+    const docId = `otp:${input.mobile}:${input.id}`;
+    await this.sessionsLookup.items.create({
+      id: docId,
+      challenge_id: input.id,
+      type: 'otp_challenge',
+      mobile: input.mobile,
+      purpose: input.purpose,
+      full_name: input.fullName,
+      code_hash: input.codeHash,
+      attempts: input.attempts,
+      max_attempts: input.maxAttempts,
+      expires_at: input.expiresAt,
+      created_at: input.createdAt,
+      consumed_at: null,
+      ttl: ttlSecondsFromIso(input.expiresAt, 300),
+    });
+    return { ...input, consumedAt: null };
+  }
+
+  async getLatestOtpChallenge(mobile: string): Promise<OtpChallengeRecord | null> {
+    const { resources } = await this.sessionsLookup.items
+      .query<Record<string, unknown>>({
+        query:
+          'SELECT TOP 1 * FROM c WHERE c.type = @type AND c.mobile = @mobile AND IS_NULL(c.consumed_at) ORDER BY c.created_at DESC',
+        parameters: [
+          { name: '@type', value: 'otp_challenge' },
+          { name: '@mobile', value: mobile },
+        ],
+      })
+      .fetchAll();
+    const doc = resources[0];
+    if (!doc) return null;
+    return {
+      id: String(doc.challenge_id ?? doc.id),
+      mobile: String(doc.mobile),
+      purpose: doc.purpose === 'signup' ? 'signup' : doc.purpose === 'reset' ? 'reset' : 'signin',
+      fullName: (doc.full_name as string | null) ?? null,
+      codeHash: String(doc.code_hash),
+      attempts: Number(doc.attempts ?? 0),
+      maxAttempts: Number(doc.max_attempts ?? 5),
+      expiresAt: String(doc.expires_at),
+      createdAt: String(doc.created_at),
+      consumedAt: (doc.consumed_at as string | null) ?? null,
+    };
+  }
+
+  async incrementOtpAttempts(id: string): Promise<number> {
+    const { resources } = await this.sessionsLookup.items
+      .query<Record<string, unknown>>({
+        query: 'SELECT TOP 1 * FROM c WHERE c.type = @type AND c.challenge_id = @cid',
+        parameters: [
+          { name: '@type', value: 'otp_challenge' },
+          { name: '@cid', value: id },
+        ],
+      })
+      .fetchAll();
+    const doc = resources[0];
+    if (!doc) return 0;
+    const next = Number(doc.attempts ?? 0) + 1;
+    await this.sessionsLookup
+      .item(String(doc.id), String(doc.id))
+      .replace({ ...doc, attempts: next });
+    return next;
+  }
+
+  async consumeOtpChallenge(id: string): Promise<void> {
+    const { resources } = await this.sessionsLookup.items
+      .query<Record<string, unknown>>({
+        query: 'SELECT TOP 1 * FROM c WHERE c.type = @type AND c.challenge_id = @cid',
+        parameters: [
+          { name: '@type', value: 'otp_challenge' },
+          { name: '@cid', value: id },
+        ],
+      })
+      .fetchAll();
+    const doc = resources[0];
+    if (!doc) return;
+    await this.sessionsLookup
+      .item(String(doc.id), String(doc.id))
+      .replace({ ...doc, consumed_at: new Date().toISOString() });
+  }
+
+  async countRecentOtpChallenges(mobile: string, sinceIso: string): Promise<number> {
+    const { resources } = await this.sessionsLookup.items
+      .query<number>({
+        query:
+          'SELECT VALUE COUNT(1) FROM c WHERE c.type = @type AND c.mobile = @mobile AND c.created_at >= @since',
+        parameters: [
+          { name: '@type', value: 'otp_challenge' },
+          { name: '@mobile', value: mobile },
+          { name: '@since', value: sinceIso },
+        ],
+      })
+      .fetchAll();
+    return Number(resources[0] ?? 0);
+  }
+
+  async rebindGuestLocationsToUser(
+    guestUserId: string,
+    targetUserId: string,
+    mobile: string,
+  ): Promise<number> {
+    if (!guestUserId || !targetUserId || guestUserId === targetUserId) return 0;
+    const normalized = mobile.replace(/\D/g, '').slice(-10);
+    const guestLocs = await this.listLocations(guestUserId);
+    let moved = 0;
+    for (const loc of guestLocs) {
+      const contact = (loc.contactNumber ?? '').replace(/\D/g, '').slice(-10);
+      if (contact && contact !== normalized) continue;
+      const doc: UserDataDoc = {
+        id: loc.id,
+        user_id: targetUserId,
+        type: 'location',
+        provider: loc.provider ?? 'zepto',
+        label: loc.label,
+        area: loc.area,
+        pincode: loc.pincode,
+        flat_details: loc.flatDetails ?? null,
+        building_name: loc.buildingName ?? null,
+        landmark: loc.landmark ?? null,
+        city: loc.city ?? null,
+        state: loc.state ?? null,
+        full_address: loc.fullAddress ?? null,
+        contact_name: loc.contactName ?? null,
+        contact_number: loc.contactNumber ?? null,
+        lat: loc.lat ?? null,
+        lng: loc.lng ?? null,
+        is_default: loc.isDefault ? 1 : 0,
+        created_at: new Date().toISOString(),
+      };
+      await this.userData.items.upsert(doc);
+      await this.userData.item(loc.id, guestUserId).delete().catch(() => {});
+      moved += 1;
+    }
+    return moved;
+  }
+
   // ---- Locations ----
 
-  async listLocations(userId: string): Promise<LocationItem[]> {
+  async listLocations(userId: string, provider?: ProviderId): Promise<LocationItem[]> {
     const { resources } = await this.userData.items
       .query<UserDataDoc>(
         {
@@ -365,30 +672,35 @@ export class CosmosDbStore implements DbStore {
         { partitionKey: userId },
       )
       .fetchAll();
-    resources.sort((a, b) => {
+    const filtered = provider
+      ? resources.filter((doc) => ((doc.provider as ProviderId | undefined) ?? 'zepto') === provider)
+      : resources;
+    filtered.sort((a, b) => {
       const defDiff = Number(b.is_default ?? 0) - Number(a.is_default ?? 0);
       if (defDiff !== 0) return defDiff;
       return String(a.created_at ?? '').localeCompare(String(b.created_at ?? ''));
     });
-    return resources.map((doc) => this.mapLocation(doc));
+    return filtered.map((doc) => this.mapLocation(doc));
   }
 
-  async getDefaultLocation(userId: string): Promise<LocationItem | null> {
-    const all = await this.listLocations(userId);
+  async getDefaultLocation(userId: string, provider?: ProviderId): Promise<LocationItem | null> {
+    const all = await this.listLocations(userId, provider);
     return all[0] ?? null;
   }
 
   async createLocation(userId: string, input: LocationInput): Promise<LocationItem> {
     const id = `loc-${randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
+    const provider: ProviderId = input.provider ?? 'zepto';
     const makeDefault = Boolean(input.isDefault);
     if (makeDefault) {
-      await this.clearDefaultFlagForLocations(userId);
+      await this.clearDefaultFlagForLocations(userId, undefined, provider);
     }
     const doc: UserDataDoc = {
       id,
       user_id: userId,
       type: 'location',
+      provider,
       label: input.label,
       area: input.area,
       pincode: input.pincode,
@@ -424,13 +736,15 @@ export class CosmosDbStore implements DbStore {
     }
     if (!existing || existing.type !== 'location') return null;
 
+    const provider: ProviderId = input.provider ?? ((existing.provider as ProviderId | undefined) ?? 'zepto');
     const nextDefault =
       input.isDefault !== undefined ? (input.isDefault ? 1 : 0) : Number(existing.is_default ?? 0);
     if (nextDefault === 1) {
-      await this.clearDefaultFlagForLocations(userId, id);
+      await this.clearDefaultFlagForLocations(userId, id, provider);
     }
     const updated: UserDataDoc = {
       ...existing,
+      provider,
       label: input.label,
       area: input.area,
       pincode: input.pincode,
@@ -460,25 +774,26 @@ export class CosmosDbStore implements DbStore {
       throw err;
     }
     if (!existing || existing.type !== 'location') return false;
+    const provider: ProviderId = (existing.provider as ProviderId | undefined) ?? 'zepto';
     await this.userData.item(id, userId).delete();
     if (Number(existing.is_default) === 1) {
-      const remaining = await this.listLocations(userId);
+      const remaining = await this.listLocations(userId, provider);
       if (remaining[0]) {
-        await this.setDefaultLocation(userId, remaining[0].id);
+        await this.setDefaultLocation(userId, remaining[0].id, provider);
       }
     }
     return true;
   }
 
-  async clearAllLocations(userId: string): Promise<number> {
-    const items = await this.listLocations(userId);
+  async clearAllLocations(userId: string, provider?: ProviderId): Promise<number> {
+    const items = await this.listLocations(userId, provider);
     for (const loc of items) {
       await this.userData.item(loc.id, userId).delete().catch(() => {});
     }
     return items.length;
   }
 
-  async setDefaultLocation(userId: string, id: string): Promise<LocationItem | null> {
+  async setDefaultLocation(userId: string, id: string, provider?: ProviderId): Promise<LocationItem | null> {
     let target: UserDataDoc | undefined;
     try {
       const res = await this.userData.item(id, userId).read<UserDataDoc>();
@@ -488,13 +803,18 @@ export class CosmosDbStore implements DbStore {
       throw err;
     }
     if (!target || target.type !== 'location') return null;
-    await this.clearDefaultFlagForLocations(userId, id);
-    const updated: UserDataDoc = { ...target, is_default: 1 };
+    const targetProvider: ProviderId = provider ?? ((target.provider as ProviderId | undefined) ?? 'zepto');
+    await this.clearDefaultFlagForLocations(userId, id, targetProvider);
+    const updated: UserDataDoc = { ...target, provider: targetProvider, is_default: 1 };
     await this.userData.item(id, userId).replace(updated);
     return this.mapLocation(updated);
   }
 
-  private async clearDefaultFlagForLocations(userId: string, exceptId?: string): Promise<void> {
+  private async clearDefaultFlagForLocations(
+    userId: string,
+    exceptId?: string,
+    provider?: ProviderId,
+  ): Promise<void> {
     const { resources } = await this.userData.items
       .query<UserDataDoc>(
         {
@@ -509,6 +829,7 @@ export class CosmosDbStore implements DbStore {
       .fetchAll();
     for (const doc of resources) {
       if (exceptId && doc.id === exceptId) continue;
+      if (provider && ((doc.provider as ProviderId | undefined) ?? 'zepto') !== provider) continue;
       await this.userData.item(doc.id, userId).replace({ ...doc, is_default: 0 });
     }
   }
@@ -516,6 +837,7 @@ export class CosmosDbStore implements DbStore {
   private mapLocation(doc: UserDataDoc): LocationItem {
     return {
       id: doc.id,
+      provider: ((doc.provider as ProviderId | undefined) ?? 'zepto'),
       label: String(doc.label),
       area: String(doc.area),
       pincode: String(doc.pincode),

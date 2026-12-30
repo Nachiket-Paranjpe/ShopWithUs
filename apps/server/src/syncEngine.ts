@@ -34,6 +34,8 @@ function getCheckoutUrl(provider: ProviderId): string {
       return 'https://blinkit.com/';
     case 'zepto':
       return 'https://www.zeptonow.com/';
+    case 'instamart':
+      return 'https://www.swiggy.com/instamart';
   }
 }
 
@@ -393,6 +395,35 @@ async function runSyncPipeline(
     );
     const { snapshot, hasConflict, summaryDetail } = await adapter.applyMutationsAndVerify(draftItems, freshDiff);
     await dbStore.saveRemoteCartSnapshot(userId, snapshot);
+
+    // Reconcile draft cart prices with the store's authoritative live unit prices so
+    // Cart, Review & Sync, and Checkout always show the exact same live prices.
+    const liveLineBySku = new Map(snapshot.items.map((line) => [line.externalSkuId, line]));
+    for (const draft of draftItems) {
+      const liveLine = liveLineBySku.get(draft.externalSkuId);
+      if (!liveLine || liveLine.unitPrice <= 0) continue;
+      if (draft.snapshotPrice !== liveLine.unitPrice || draft.mrp !== liveLine.mrp) {
+        await dbStore.upsertDraftCartItem(userId, {
+          provider: draft.provider,
+          externalSkuId: draft.externalSkuId,
+          canonicalGroupId: draft.canonicalGroupId,
+          name: draft.name,
+          brand: draft.brand,
+          packSize: draft.packSize,
+          imageUrl: draft.imageUrl,
+          qty: draft.qty,
+          snapshotPrice: liveLine.unitPrice,
+          mrp: liveLine.mrp > 0 ? liveLine.mrp : draft.mrp,
+          maxPurchasableQty: draft.maxPurchasableQty,
+          stockStatus: draft.stockStatus,
+          lowStockLabel: draft.lowStockLabel,
+          deepLinkUrl: draft.deepLinkUrl,
+          sourceType: snapshot.sourceType,
+          etaMinutes: snapshot.etaMinutes,
+          externalMeta: draft.externalMeta,
+        });
+      }
+    }
     await recordStep(
       userId,
       jobId,
