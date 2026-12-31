@@ -1193,7 +1193,7 @@ export function App() {
             [
               { id: 'shop', label: 'Shop', icon: ShoppingBag, badge: 0 },
               { id: 'cart', label: 'Cart', icon: ShoppingCart, badge: totalItems },
-              ...(!import.meta.env.PROD ? [{ id: 'log', label: 'Log', icon: Activity, badge: 0 }] : []),
+              ...(!import.meta.env.PROD ? [{ id: 'log' as const, label: 'Log', icon: Activity, badge: 0 }] : []),
             ] as const
           ).map((item) => {
             const Icon = item.icon;
