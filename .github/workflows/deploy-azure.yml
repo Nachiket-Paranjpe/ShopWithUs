@@ -93,7 +93,7 @@ jobs:
               frontendImage="${{ needs.build-and-push.outputs.frontend_image }}" \
               vaultKey="${{ secrets.QUICKSYNC_VAULT_KEY }}" \
               emailProvider="${{ vars.EMAIL_PROVIDER }}" \
-              emailApiKey="${{ secrets.EMAIL_API_KEY }}" \
+              emailApiKey="${{ vars.EMAIL_API_KEY }}" \
               emailFrom="${{ vars.EMAIL_FROM }}"
       - name: Deploy Staging Revision
         run: |
@@ -106,5 +106,5 @@ jobs:
               frontendImage="${{ needs.build-and-push.outputs.frontend_image }}" \
               vaultKey="${{ secrets.QUICKSYNC_VAULT_KEY }}" \
               emailProvider="${{ vars.EMAIL_PROVIDER }}" \
-              emailApiKey="${{ secrets.EMAIL_API_KEY }}" \
+              emailApiKey="${{ vars.EMAIL_API_KEY }}" \
               emailFrom="${{ vars.EMAIL_FROM }}"
