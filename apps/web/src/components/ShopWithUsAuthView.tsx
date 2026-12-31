@@ -234,17 +234,7 @@ export function ShopWithUsAuthView({
     }
   }
 
-  async function handleVerifyOtp(e: FormEvent) {
-    e.preventDefault();
-    const code = otpDigits.join('');
-    if (!AUTH_REGEX.otpCode.test(code)) {
-      setError('Enter all 6 numeric digits of your code.');
-      return;
-    }
-    setError(null);
-    setSubmitting(true);
-    try {
-      useEffect(() => {
+  useEffect(() => {
     if (!setup2faData?.otpauthUri) {
       setSetup2faQrUrl(null);
       return;
@@ -262,7 +252,17 @@ export function ShopWithUsAuthView({
     };
   }, [setup2faData?.otpauthUri]);
 
-  const cleanEmail = email.trim().toLowerCase();
+  async function handleVerifyOtp(e: FormEvent) {
+    e.preventDefault();
+    const code = otpDigits.join('');
+    if (!AUTH_REGEX.otpCode.test(code)) {
+      setError('Enter all 6 numeric digits of your code.');
+      return;
+    }
+    setError(null);
+    setSubmitting(true);
+    try {
+      const cleanEmail = email.trim().toLowerCase();
       const res = await api.verifyEmailOtp(cleanEmail, code, fullName.trim() || undefined);
       onAuthenticated(res.user);
     } catch (err) {

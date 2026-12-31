@@ -387,7 +387,7 @@ export function App() {
     const extras = merged.filter(
       (c) => c !== BUY_AGAIN_CATEGORY && !storeBaseCategories.includes(c),
     );
-    return ['All', ...(hasBuyAgain ? [BUY_AGAIN_CATEGORY] : []), ...storeBaseCategories, ...extras];
+    return [...(hasBuyAgain ? [BUY_AGAIN_CATEGORY] : []), ...storeBaseCategories, ...extras];
   }, [storeBaseCategories, knownCategoriesByStore, activeProvider, catalogQuery.data?.categories]);
 
   const defaultLocation = useMemo(() => {

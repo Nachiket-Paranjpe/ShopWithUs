@@ -2118,10 +2118,37 @@ async function getOrCreateMcpSession(
       throw new Error(tokenResult.reason);
     }
 
+    const fetchWithRetryAfter: typeof fetch = async (input, init) => {
+      const maxAttempts = 3;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        const res = await fetch(input, init);
+        if (res.status !== 429 || attempt === maxAttempts) {
+          return res;
+        }
+        const retryAfterRaw = res.headers.get('retry-after');
+        let waitMs = 1500 * attempt;
+        if (retryAfterRaw) {
+          const seconds = Number(retryAfterRaw);
+          if (Number.isFinite(seconds) && seconds > 0) {
+            waitMs = Math.min(seconds * 1000, 30_000);
+          } else {
+            const targetDate = Date.parse(retryAfterRaw);
+            if (!Number.isNaN(targetDate)) {
+              waitMs = Math.min(Math.max(targetDate - Date.now(), 500), 30_000);
+            }
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+      return fetch(input, init);
+    };
+
     const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+      fetch: fetchWithRetryAfter,
       requestInit: {
         headers: {
           Authorization: `Bearer ${tokenResult.token}`,
+          'User-Agent': 'ShopWithUs-MCP-Client/1.0',
         },
       },
     });
