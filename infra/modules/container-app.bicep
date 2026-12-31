@@ -75,7 +75,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
       activeRevisionsMode: 'Multiple'
       secrets: concat(baseSecrets, emailSecret)
       ingress: {
-        external: true
+        external: false
         targetPort: 3001
         allowInsecure: false
         transport: 'http'
@@ -189,7 +189,7 @@ resource frontendApp 'Microsoft.App/containerApps@2024-03-01' = {
             memory: '0.5Gi'
           }
           env: [
-            { name: 'BACKEND_URL', value: 'https://${appName}.${containerAppsEnv.properties.defaultDomain}' }
+            { name: 'BACKEND_URL', value: 'https://${appName}.internal.${containerAppsEnv.properties.defaultDomain}' }
           ]
         }
       ]
