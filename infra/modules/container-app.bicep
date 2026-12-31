@@ -8,8 +8,8 @@ param logAnalyticsName string
 param logAnalyticsCustomerId string
 param appInsightsConnectionString string
 param containerImage string
-param frontendImage string = ''
-param frontendAppName string = '${appName}-web'
+param frontendImage string
+param frontendAppName string
 param cosmosEndpoint string
 param cosmosDatabase string
 @secure()
@@ -94,7 +94,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
             [
               { name: 'NODE_ENV', value: 'production' }
               { name: 'PORT', value: '3001' }
-              { name: 'SERVE_STATIC', value: 'true' }
+              { name: 'SERVE_STATIC', value: 'false' }
               { name: 'AZURE_CLIENT_ID', value: identityClientId }
               { name: 'COSMOS_ENDPOINT', value: cosmosEndpoint }
               { name: 'COSMOS_DATABASE', value: cosmosDatabase }
@@ -164,7 +164,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
   }
 }
 
-resource frontendApp 'Microsoft.App/containerApps@2024-03-01' = if (!empty(frontendImage)) {
+resource frontendApp 'Microsoft.App/containerApps@2024-03-01' = {
   name: frontendAppName
   location: location
   tags: union(tags, { 'azd-service-name': 'frontend' })
@@ -213,5 +213,5 @@ resource frontendApp 'Microsoft.App/containerApps@2024-03-01' = if (!empty(front
 
 output fqdn string = containerApp.properties.configuration.ingress.fqdn
 output uri string = 'https://${containerApp.properties.configuration.ingress.fqdn}'
-output frontendFqdn string = !empty(frontendImage) ? frontendApp.properties.configuration.ingress.fqdn : ''
-output frontendUri string = !empty(frontendImage) ? 'https://${frontendApp.properties.configuration.ingress.fqdn}' : ''
+output frontendFqdn string = frontendApp.properties.configuration.ingress.fqdn
+output frontendUri string = 'https://${frontendApp.properties.configuration.ingress.fqdn}'

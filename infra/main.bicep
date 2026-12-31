@@ -105,7 +105,7 @@ module containerApp 'modules/container-app.bicep' = {
   scope: rg
   params: {
     envName: '${abbrs.containerAppEnv}shopwithus-${take(resourceToken, 8)}'
-    appName: '${abbrs.containerApp}shopwithus-${take(resourceToken, 8)}'
+    appName: '${abbrs.containerApp}shopwithus-backend-${take(resourceToken, 8)}'
     location: location
     tags: tags
     identityId: identity.outputs.id
@@ -115,7 +115,7 @@ module containerApp 'modules/container-app.bicep' = {
     appInsightsConnectionString: monitoring.outputs.appInsightsConnectionString
     containerImage: containerImage
     frontendImage: frontendImage
-    frontendAppName: '${abbrs.containerApp}shopwithus-web-${take(resourceToken, 8)}'
+    frontendAppName: '${abbrs.containerApp}shopwithus-frontend-${take(resourceToken, 8)}'
     cosmosEndpoint: cosmos.outputs.endpoint
     cosmosDatabase: cosmos.outputs.databaseName
     vaultKey: vaultKey
