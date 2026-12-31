@@ -15,6 +15,8 @@ param vaultKey string
 param vaultKeyId string
 param zeptoClientId string
 param zeptoRedirectUri string
+param instamartClientId string = ''
+param instamartRedirectUri string = ''
 @secure()
 param olaMapsApiKey string
 param emailProvider string = ''
@@ -112,6 +114,8 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
               { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsightsConnectionString }
               { name: 'ZEPTO_CLIENT_ID', value: zeptoClientId }
               { name: 'ZEPTO_REDIRECT_URI', value: empty(zeptoRedirectUri) ? 'https://${appName}.${containerAppsEnv.properties.defaultDomain}/api/connections/zepto/auth/callback' : zeptoRedirectUri }
+              { name: 'INSTAMART_CLIENT_ID', value: instamartClientId }
+              { name: 'INSTAMART_REDIRECT_URI', value: empty(instamartRedirectUri) ? 'https://${appName}.${containerAppsEnv.properties.defaultDomain}/api/connections/instamart/auth/callback' : instamartRedirectUri }
             ],
             empty(olaMapsApiKey)
               ? []
