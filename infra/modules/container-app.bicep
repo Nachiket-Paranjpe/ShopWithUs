@@ -111,7 +111,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
               { name: 'CORS_ORIGINS', value: 'https://${appName}.${containerAppsEnv.properties.defaultDomain}' }
               { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsightsConnectionString }
               { name: 'ZEPTO_CLIENT_ID', value: zeptoClientId }
-              { name: 'ZEPTO_REDIRECT_URI', value: empty(zeptoRedirectUri) ? 'http://localhost/callback' : zeptoRedirectUri }
+              { name: 'ZEPTO_REDIRECT_URI', value: empty(zeptoRedirectUri) ? 'https://${appName}.${containerAppsEnv.properties.defaultDomain}/api/connections/zepto/auth/callback' : zeptoRedirectUri }
             ],
             empty(olaMapsApiKey)
               ? []
