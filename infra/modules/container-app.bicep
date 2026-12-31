@@ -213,5 +213,6 @@ resource frontendApp 'Microsoft.App/containerApps@2024-03-01' = {
 
 output fqdn string = containerApp.properties.configuration.ingress.fqdn
 output uri string = 'https://${containerApp.properties.configuration.ingress.fqdn}'
+output outboundIpAddresses array = containerApp.properties.outboundIpAddresses
 output frontendFqdn string = frontendApp.properties.configuration.ingress.fqdn
 output frontendUri string = 'https://${frontendApp.properties.configuration.ingress.fqdn}'

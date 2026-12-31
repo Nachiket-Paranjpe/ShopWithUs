@@ -71,7 +71,7 @@ module identity 'modules/identity.bicep' = {
   name: 'identity'
   scope: rg
   params: {
-    name: '${abbrs.managedIdentity}shopwithus-${resourceToken}'
+    name: 'id-shopwithus-${environmentName}'
     location: location
     tags: tags
   }
@@ -81,8 +81,8 @@ module monitoring 'modules/monitoring.bicep' = {
   name: 'monitoring'
   scope: rg
   params: {
-    logAnalyticsName: '${abbrs.logAnalytics}shopwithus-${resourceToken}'
-    appInsightsName: '${abbrs.appInsights}shopwithus-${resourceToken}'
+    logAnalyticsName: 'log-shopwithus-${environmentName}'
+    appInsightsName: 'appi-shopwithus-${environmentName}'
     location: location
     tags: tags
   }
@@ -92,7 +92,7 @@ module cosmos 'modules/cosmos-db.bicep' = {
   name: 'cosmos'
   scope: rg
   params: {
-    accountName: '${abbrs.cosmosAccount}swu-${take(resourceToken, 10)}'
+    accountName: 'cosmos-shopwithus-${environmentName}'
     databaseName: 'shopwithus'
     location: location
     principalId: identity.outputs.principalId
@@ -104,8 +104,8 @@ module containerApp 'modules/container-app.bicep' = {
   name: 'container-app'
   scope: rg
   params: {
-    envName: '${abbrs.containerAppEnv}shopwithus-${take(resourceToken, 8)}'
-    appName: '${abbrs.containerApp}shopwithus-backend-${take(resourceToken, 8)}'
+    envName: 'cae-shopwithus-${environmentName}'
+    appName: 'ca-shopwithus-backend'
     location: location
     tags: tags
     identityId: identity.outputs.id
@@ -115,7 +115,7 @@ module containerApp 'modules/container-app.bicep' = {
     appInsightsConnectionString: monitoring.outputs.appInsightsConnectionString
     containerImage: containerImage
     frontendImage: frontendImage
-    frontendAppName: '${abbrs.containerApp}shopwithus-frontend-${take(resourceToken, 8)}'
+    frontendAppName: 'ca-shopwithus-frontend'
     cosmosEndpoint: cosmos.outputs.endpoint
     cosmosDatabase: cosmos.outputs.databaseName
     vaultKey: vaultKey
@@ -127,6 +127,17 @@ module containerApp 'modules/container-app.bicep' = {
     emailProvider: emailProvider
     emailApiKey: emailApiKey
     emailFrom: emailFrom
+  }
+}
+
+module cosmosFirewall 'modules/cosmos-firewall.bicep' = {
+  name: 'cosmos-firewall'
+  scope: rg
+  params: {
+    accountName: 'cosmos-shopwithus-${environmentName}'
+    location: location
+    allowedIpAddresses: containerApp.outputs.outboundIpAddresses
+    tags: tags
   }
 }
 
