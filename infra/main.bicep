@@ -31,10 +31,6 @@ param instamartClientId string = ''
 @description('Optional Swiggy Instamart OAuth redirect URI override.')
 param instamartRedirectUri string = ''
 
-@description('Optional Ola Maps server-side API key.')
-@secure()
-param olaMapsApiKey string = ''
-
 @description('Optional email OTP provider for Azure (e.g. brevo or resend).')
 param emailProvider string = ''
 
@@ -123,7 +119,6 @@ module containerApp 'modules/container-app.bicep' = {
     zeptoRedirectUri: zeptoRedirectUri
     instamartClientId: instamartClientId
     instamartRedirectUri: instamartRedirectUri
-    olaMapsApiKey: olaMapsApiKey
     emailProvider: emailProvider
     emailApiKey: emailApiKey
     emailFrom: emailFrom

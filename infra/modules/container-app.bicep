@@ -17,8 +17,6 @@ param zeptoClientId string
 param zeptoRedirectUri string
 param instamartClientId string = ''
 param instamartRedirectUri string = ''
-@secure()
-param olaMapsApiKey string
 param emailProvider string = ''
 @secure()
 param emailApiKey string = ''
@@ -50,15 +48,6 @@ var baseSecrets = [
   }
 ]
 
-var olaSecret = empty(olaMapsApiKey)
-  ? []
-  : [
-      {
-        name: 'ola-maps-api-key'
-        value: olaMapsApiKey
-      }
-    ]
-
 var emailSecret = empty(emailApiKey)
   ? []
   : [
@@ -82,7 +71,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
     managedEnvironmentId: containerAppsEnv.id
     configuration: {
       activeRevisionsMode: 'Multiple'
-      secrets: concat(baseSecrets, olaSecret, emailSecret)
+      secrets: concat(baseSecrets, emailSecret)
       ingress: {
         external: true
         targetPort: 3001
@@ -117,11 +106,6 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
               { name: 'INSTAMART_CLIENT_ID', value: instamartClientId }
               { name: 'INSTAMART_REDIRECT_URI', value: empty(instamartRedirectUri) ? 'https://shopwithus.sequoiapartners.com/api/connections/instamart/auth/callback' : instamartRedirectUri }
             ],
-            empty(olaMapsApiKey)
-              ? []
-              : [
-                  { name: 'OLA_MAPS_API_KEY', secretRef: 'ola-maps-api-key' }
-                ],
             empty(emailProvider)
               ? []
               : [
