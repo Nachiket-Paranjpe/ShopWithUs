@@ -113,9 +113,9 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
               { name: 'CORS_ORIGINS', value: 'https://${appName}.${containerAppsEnv.properties.defaultDomain}' }
               { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsightsConnectionString }
               { name: 'ZEPTO_CLIENT_ID', value: zeptoClientId }
-              { name: 'ZEPTO_REDIRECT_URI', value: empty(zeptoRedirectUri) ? 'https://${appName}.${containerAppsEnv.properties.defaultDomain}/api/connections/zepto/auth/callback' : zeptoRedirectUri }
+              { name: 'ZEPTO_REDIRECT_URI', value: empty(zeptoRedirectUri) ? 'https://shopwithus.sequoiapartners.com/api/connections/zepto/auth/callback' : zeptoRedirectUri }
               { name: 'INSTAMART_CLIENT_ID', value: instamartClientId }
-              { name: 'INSTAMART_REDIRECT_URI', value: empty(instamartRedirectUri) ? 'https://${appName}.${containerAppsEnv.properties.defaultDomain}/api/connections/instamart/auth/callback' : instamartRedirectUri }
+              { name: 'INSTAMART_REDIRECT_URI', value: empty(instamartRedirectUri) ? 'https://shopwithus.sequoiapartners.com/api/connections/instamart/auth/callback' : instamartRedirectUri }
             ],
             empty(olaMapsApiKey)
               ? []
