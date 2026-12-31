@@ -98,8 +98,8 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
               { name: 'COSMOS_DATABASE', value: cosmosDatabase }
               { name: 'QUICKSYNC_VAULT_KEY', secretRef: 'quicksync-vault-key' }
               { name: 'QUICKSYNC_VAULT_KEY_ID', value: vaultKeyId }
-              { name: 'PUBLIC_BASE_URL', value: 'https://${appName}.${containerAppsEnv.properties.defaultDomain}' }
-              { name: 'CORS_ORIGINS', value: 'https://${appName}.${containerAppsEnv.properties.defaultDomain}' }
+              { name: 'PUBLIC_BASE_URL', value: 'https://shopwithus.sequoiapartners.com' }
+              { name: 'CORS_ORIGINS', value: 'https://shopwithus.sequoiapartners.com,https://${appName}.${containerAppsEnv.properties.defaultDomain}' }
               { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsightsConnectionString }
               { name: 'ZEPTO_CLIENT_ID', value: zeptoClientId }
               { name: 'ZEPTO_REDIRECT_URI', value: empty(zeptoRedirectUri) ? 'https://shopwithus.sequoiapartners.com/api/connections/zepto/auth/callback' : zeptoRedirectUri }
