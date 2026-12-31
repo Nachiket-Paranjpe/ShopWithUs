@@ -12,6 +12,9 @@ param location string = 'centralindia'
 @description('Full container image reference in ghcr.io (e.g., ghcr.io/owner/shopwithus-azure:latest).')
 param containerImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
 
+@description('Full frontend container image reference in ghcr.io.')
+param frontendImage string = ''
+
 @secure()
 @description('32-byte hex or base64 AES-256-GCM encryption key for OAuth tokens.')
 param vaultKey string
@@ -111,6 +114,8 @@ module containerApp 'modules/container-app.bicep' = {
     logAnalyticsCustomerId: monitoring.outputs.logAnalyticsCustomerId
     appInsightsConnectionString: monitoring.outputs.appInsightsConnectionString
     containerImage: containerImage
+    frontendImage: frontendImage
+    frontendAppName: '${abbrs.containerApp}shopwithus-web-${take(resourceToken, 8)}'
     cosmosEndpoint: cosmos.outputs.endpoint
     cosmosDatabase: cosmos.outputs.databaseName
     vaultKey: vaultKey
@@ -129,5 +134,7 @@ output AZURE_LOCATION string = location
 output AZURE_RESOURCE_GROUP string = rg.name
 output SERVICE_WEB_URI string = containerApp.outputs.uri
 output SERVICE_WEB_FQDN string = containerApp.outputs.fqdn
+output SERVICE_FRONTEND_URI string = containerApp.outputs.frontendUri
+output SERVICE_FRONTEND_FQDN string = containerApp.outputs.frontendFqdn
 output COSMOS_ENDPOINT string = cosmos.outputs.endpoint
 output COSMOS_DATABASE string = cosmos.outputs.databaseName

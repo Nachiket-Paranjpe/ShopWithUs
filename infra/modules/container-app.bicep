@@ -8,6 +8,8 @@ param logAnalyticsName string
 param logAnalyticsCustomerId string
 param appInsightsConnectionString string
 param containerImage string
+param frontendImage string = ''
+param frontendAppName string = '${appName}-web'
 param cosmosEndpoint string
 param cosmosDatabase string
 @secure()
@@ -99,7 +101,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
               { name: 'QUICKSYNC_VAULT_KEY', secretRef: 'quicksync-vault-key' }
               { name: 'QUICKSYNC_VAULT_KEY_ID', value: vaultKeyId }
               { name: 'PUBLIC_BASE_URL', value: 'https://shopwithus.sequoiapartners.com' }
-              { name: 'CORS_ORIGINS', value: 'https://shopwithus.sequoiapartners.com,https://${appName}.${containerAppsEnv.properties.defaultDomain}' }
+              { name: 'CORS_ORIGINS', value: 'https://shopwithus.sequoiapartners.com,https://${frontendAppName}.${containerAppsEnv.properties.defaultDomain},https://${appName}.${containerAppsEnv.properties.defaultDomain}' }
               { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsightsConnectionString }
               { name: 'ZEPTO_CLIENT_ID', value: zeptoClientId }
               { name: 'ZEPTO_REDIRECT_URI', value: empty(zeptoRedirectUri) ? 'https://shopwithus.sequoiapartners.com/api/connections/zepto/auth/callback' : zeptoRedirectUri }
@@ -162,5 +164,54 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
   }
 }
 
+resource frontendApp 'Microsoft.App/containerApps@2024-03-01' = if (!empty(frontendImage)) {
+  name: frontendAppName
+  location: location
+  tags: union(tags, { 'azd-service-name': 'frontend' })
+  properties: {
+    managedEnvironmentId: containerAppsEnv.id
+    configuration: {
+      activeRevisionsMode: 'Multiple'
+      ingress: {
+        external: true
+        targetPort: 8080
+        allowInsecure: false
+        transport: 'http'
+      }
+    }
+    template: {
+      containers: [
+        {
+          name: 'frontend'
+          image: frontendImage
+          resources: {
+            cpu: json('0.25')
+            memory: '0.5Gi'
+          }
+          env: [
+            { name: 'BACKEND_URL', value: 'https://${appName}.${containerAppsEnv.properties.defaultDomain}' }
+          ]
+        }
+      ]
+      scale: {
+        minReplicas: 0
+        maxReplicas: 2
+        rules: [
+          {
+            name: 'http-scaling'
+            http: {
+              metadata: {
+                concurrentRequests: '20'
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}
+
 output fqdn string = containerApp.properties.configuration.ingress.fqdn
 output uri string = 'https://${containerApp.properties.configuration.ingress.fqdn}'
+output frontendFqdn string = !empty(frontendImage) ? frontendApp.properties.configuration.ingress.fqdn : ''
+output frontendUri string = !empty(frontendImage) ? 'https://${frontendApp.properties.configuration.ingress.fqdn}' : ''

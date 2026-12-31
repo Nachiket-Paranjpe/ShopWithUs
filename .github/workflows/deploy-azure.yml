@@ -29,6 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.image_ref.outputs.image }}
+      frontend_image: ${{ steps.image_ref.outputs.frontend_image }}
     steps:
       - uses: actions/checkout@v4
       - uses: docker/login-action@v3
@@ -49,12 +50,26 @@ jobs:
           file: ./Dockerfile
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+      - id: meta_web
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/shopwithus-azure-web
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.web
+          push: true
+          tags: ${{ steps.meta_web.outputs.tags }}
       # Emit single immutable sha- tag so Azure Container Apps always creates a new revision.
       - id: image_ref
         run: |
           SHORT_SHA="${GITHUB_SHA::7}"
           OWNER_LC="${GITHUB_REPOSITORY_OWNER,,}"
           echo "image=ghcr.io/${OWNER_LC}/shopwithus-azure:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "frontend_image=ghcr.io/${OWNER_LC}/shopwithus-azure-web:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
   what-if-and-staging:
     needs: build-and-push
@@ -75,6 +90,7 @@ jobs:
             --template-file infra/main.bicep \
             --parameters environmentName=staging \
               containerImage="${{ needs.build-and-push.outputs.image }}" \
+              frontendImage="${{ needs.build-and-push.outputs.frontend_image }}" \
               vaultKey="${{ secrets.QUICKSYNC_VAULT_KEY }}" \
               emailProvider="${{ vars.EMAIL_PROVIDER }}" \
               emailApiKey="${{ secrets.EMAIL_API_KEY }}" \
@@ -87,6 +103,7 @@ jobs:
             --template-file infra/main.bicep \
             --parameters environmentName=staging \
               containerImage="${{ needs.build-and-push.outputs.image }}" \
+              frontendImage="${{ needs.build-and-push.outputs.frontend_image }}" \
               vaultKey="${{ secrets.QUICKSYNC_VAULT_KEY }}" \
               emailProvider="${{ vars.EMAIL_PROVIDER }}" \
               emailApiKey="${{ secrets.EMAIL_API_KEY }}" \
