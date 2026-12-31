@@ -5,6 +5,10 @@ on:
     branches: [main, azure-staging]
   workflow_dispatch:
 
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
   packages: write
@@ -50,6 +54,8 @@ jobs:
           file: ./Dockerfile
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,scope=backend,mode=max
       - id: meta_web
         uses: docker/metadata-action@v5
         with:
@@ -63,6 +69,8 @@ jobs:
           file: ./Dockerfile.web
           push: true
           tags: ${{ steps.meta_web.outputs.tags }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,scope=frontend,mode=max
       # Emit single immutable sha- tag so Azure Container Apps always creates a new revision.
       - id: image_ref
         run: |
@@ -83,18 +91,6 @@ jobs:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      - name: Bicep What-If (Staging)
-        run: |
-          az deployment sub what-if \
-            --location centralindia \
-            --template-file infra/main.bicep \
-            --parameters environmentName=staging \
-              containerImage="${{ needs.build-and-push.outputs.image }}" \
-              frontendImage="${{ needs.build-and-push.outputs.frontend_image }}" \
-              vaultKey="${{ secrets.QUICKSYNC_VAULT_KEY }}" \
-              emailProvider="${{ vars.EMAIL_PROVIDER }}" \
-              emailApiKey="${{ vars.EMAIL_API_KEY }}" \
-              emailFrom="${{ vars.EMAIL_FROM }}"
       - name: Deploy Staging Revision
         run: |
           az deployment sub create \
