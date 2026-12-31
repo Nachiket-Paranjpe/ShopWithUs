@@ -1119,7 +1119,7 @@ export function App() {
         )}
 
         {/* ACTIVITY LOG TAB */}
-        {activeTab === 'log' && (
+        {activeTab === 'log' && !import.meta.env.PROD && (
           <ActivityLogView
             logs={visibleAuditLogs}
             isLoading={auditLogsQuery.isLoading}
@@ -1193,7 +1193,7 @@ export function App() {
             [
               { id: 'shop', label: 'Shop', icon: ShoppingBag, badge: 0 },
               { id: 'cart', label: 'Cart', icon: ShoppingCart, badge: totalItems },
-              { id: 'log', label: 'Log', icon: Activity, badge: 0 },
+              ...(!import.meta.env.PROD ? [{ id: 'log', label: 'Log', icon: Activity, badge: 0 }] : []),
             ] as const
           ).map((item) => {
             const Icon = item.icon;
