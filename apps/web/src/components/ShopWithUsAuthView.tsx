@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { ArrowLeft, Check, Copy, ExternalLink, Loader2, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, ExternalLink, Loader2, ShieldCheck } from 'lucide-react';
+import QRCode from 'qrcode';
 import { AUTH_REGEX, type AuthMode, type AuthUser } from '@quicksync/shared';
 import { api } from '../api';
 
@@ -43,9 +44,8 @@ export function ShopWithUsAuthView({
   const [optIn2fa, setOptIn2fa] = useState(false);
   const [setupUser, setSetupUser] = useState<AuthUser | null>(null);
   const [setup2faData, setSetup2faData] = useState<{ secret: string; otpauthUri: string } | null>(null);
+  const [setup2faQrUrl, setSetup2faQrUrl] = useState<string | null>(null);
   const [setup2faCode, setSetup2faCode] = useState('');
-  const [setupRecoveryCodes, setSetupRecoveryCodes] = useState<string[] | null>(null);
-  const [copiedSecret, setCopiedSecret] = useState(false);
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -73,6 +73,24 @@ export function ShopWithUsAuthView({
     }, 1000);
     return () => window.clearInterval(timer);
   }, [resendIn]);
+
+  useEffect(() => {
+    if (!setup2faData?.otpauthUri) {
+      setSetup2faQrUrl(null);
+      return;
+    }
+    let cancelled = false;
+    void QRCode.toDataURL(setup2faData.otpauthUri, { width: 196, margin: 2 })
+      .then((url) => {
+        if (!cancelled) setSetup2faQrUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setSetup2faQrUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [setup2faData?.otpauthUri]);
 
   const cleanEmail = email.trim().toLowerCase();
   const t = screen === 'signup' ? CHARCOAL_GOLD : DEEP_TEAL;
@@ -171,7 +189,6 @@ export function ShopWithUsAuthView({
             setSetupUser(res.user);
             setSetup2faData({ secret: setup.secret, otpauthUri: setup.otpauthUri });
             setSetup2faCode('');
-            setSetupRecoveryCodes(null);
             setScreen('2fa-setup');
             return;
           }
@@ -227,7 +244,25 @@ export function ShopWithUsAuthView({
     setError(null);
     setSubmitting(true);
     try {
-      const cleanEmail = email.trim().toLowerCase();
+      useEffect(() => {
+    if (!setup2faData?.otpauthUri) {
+      setSetup2faQrUrl(null);
+      return;
+    }
+    let cancelled = false;
+    void QRCode.toDataURL(setup2faData.otpauthUri, { width: 196, margin: 2 })
+      .then((url) => {
+        if (!cancelled) setSetup2faQrUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setSetup2faQrUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [setup2faData?.otpauthUri]);
+
+  const cleanEmail = email.trim().toLowerCase();
       const res = await api.verifyEmailOtp(cleanEmail, code, fullName.trim() || undefined);
       onAuthenticated(res.user);
     } catch (err) {
@@ -267,9 +302,8 @@ export function ShopWithUsAuthView({
     setSubmitting(true);
     try {
       const res = await api.enable2fa(setup2faCode.trim());
-      setSetupUser(res.user);
-      setSetupRecoveryCodes(res.recoveryCodes);
       setSetup2faCode('');
+      onAuthenticated(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Incorrect authenticator code. Please try again.');
     } finally {
@@ -622,13 +656,19 @@ export function ShopWithUsAuthView({
                   Optional Two-Factor Setup
                 </div>
                 <h2 className="text-xl font-extrabold tracking-tight text-zinc-900">
-                  {setupRecoveryCodes ? 'Save your recovery codes' : 'Set up Authenticator App'}
+                  Set up Authenticator App
                 </h2>
-                <p className="mt-1 text-xs text-stone-500">
-                  {setupRecoveryCodes
-                    ? 'Two-factor authentication is now active. Store these one-time codes safely in case you lose access to your app.'
-                    : 'Copy this key into Google Authenticator, Microsoft Authenticator, or Authy, then enter the 6-digit code below.'}
-                </p>
+                <ol className="mt-2 space-y-1 rounded-xl border border-teal-100 bg-teal-50/70 px-3.5 py-2.5 text-xs text-slate-700">
+                  <li>
+                    <strong>1.</strong> Open <strong>Google Authenticator</strong>, <strong>Microsoft Authenticator</strong>, or <strong>Authy</strong> on your phone.
+                  </li>
+                  <li>
+                    <strong>2.</strong> Tap <strong>+</strong> &rarr; <strong>Scan a QR code</strong> and scan the code below.
+                  </li>
+                  <li>
+                    <strong>3.</strong> Enter the <strong>6-digit code</strong> shown in your app.
+                  </li>
+                </ol>
 
                 {error && (
                   <div className="mt-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-700">
@@ -636,43 +676,21 @@ export function ShopWithUsAuthView({
                   </div>
                 )}
 
-                {setupRecoveryCodes ? (
-                  <div className="mt-5 space-y-4">
-                    <div className="grid grid-cols-2 gap-2 rounded-xl border border-teal-200 bg-teal-50 p-3.5 font-mono text-xs font-bold text-slate-900">
-                      {setupRecoveryCodes.map((code) => (
-                        <div key={code} className="rounded-lg border border-teal-200 bg-white px-2.5 py-1.5 text-center">
-                          {code}
+                <form onSubmit={handleFormSubmit} noValidate className="mt-5 space-y-4">
+                    <div className="flex flex-col items-center justify-center rounded-xl border border-stone-200 bg-stone-50 p-4">
+                      {setup2faQrUrl ? (
+                        <img
+                          src={setup2faQrUrl}
+                          alt="Authenticator QR code"
+                          width={184}
+                          height={184}
+                          className="rounded-lg border border-stone-200 bg-white p-1.5 shadow-sm"
+                        />
+                      ) : (
+                        <div className="flex h-[184px] w-[184px] items-center justify-center text-xs text-stone-400">
+                          Generating QR code…
                         </div>
-                      ))}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => onAuthenticated(setupUser)}
-                      className="flex min-h-[48px] w-full items-center justify-center rounded-xl py-3 text-sm font-extrabold text-white shadow-sm transition hover:opacity-95"
-                      style={{ background: t.button }}
-                    >
-                      Continue to ShopWithUs
-                    </button>
-                  </div>
-                ) : (
-                  <form onSubmit={handleFormSubmit} noValidate className="mt-5 space-y-4">
-                    <div className="flex items-center gap-2 rounded-xl border border-stone-300 bg-stone-50 px-3.5 py-2.5">
-                      <code className="flex-1 truncate text-xs font-bold tracking-wider text-zinc-900">
-                        {setup2faData.secret}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(setup2faData.secret).then(() => {
-                            setCopiedSecret(true);
-                            window.setTimeout(() => setCopiedSecret(false), 2000);
-                          });
-                        }}
-                        className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-xs font-bold text-zinc-700 shadow-sm hover:bg-stone-100"
-                      >
-                        {copiedSecret ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-                        {copiedSecret ? 'Copied' : 'Copy'}
-                      </button>
+                      )}
                     </div>
                     <a
                       href={setup2faData.otpauthUri}
@@ -717,7 +735,6 @@ export function ShopWithUsAuthView({
                       Skip for now
                     </button>
                   </form>
-                )}
               </>
             ) : screen === '2fa' ? (
               <>

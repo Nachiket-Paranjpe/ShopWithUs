@@ -2025,51 +2025,66 @@ async function handleOAuthStartRoute(c: Context<AuthEnv>) {
     const frontendBase = config.isProduction
       ? config.publicBaseOrigin
       : (config.corsOrigins[0] ?? 'http://localhost:5173');
-    const loopback = await armOAuthLoopbackListener({
-      provider,
-      redirectUri: result.redirectUri,
-      frontendBaseUrl: frontendBase,
-      onCallback: async ({ code, state, error, errorDescription }) => {
-        if (error) {
-          const msg = errorDescription ?? 'Authorization denied by provider.';
-          await logAudit(userId, {
-            provider,
-            action: `${provider}.oauth.callback_denied`,
-            policyDecision: 'denied',
-            summary: `${PROVIDER_META[provider].name} OAuth authorization denied: ${error}`,
-          });
+    let parsedRedirectPort: number | null = null;
+    try {
+      const u = new URL(result.redirectUri);
+      parsedRedirectPort = u.port ? Number.parseInt(u.port, 10) : (u.protocol === 'http:' ? 80 : 443);
+    } catch {
+      parsedRedirectPort = null;
+    }
+
+    // Only arm an ephemeral loopback server when the redirect URI uses a separate port (e.g. Zepto port 80),
+    // never when it already targets this Hono server's own port (e.g. Instamart on port 3001).
+    if (parsedRedirectPort && parsedRedirectPort !== config.port) {
+      const loopback = await armOAuthLoopbackListener({
+        provider,
+        redirectUri: result.redirectUri,
+        frontendBaseUrl: frontendBase,
+        onCallback: async ({ code, state, error, errorDescription }) => {
+          if (error) {
+            const msg = errorDescription ?? 'Authorization denied by provider.';
+            await logAudit(userId, {
+              provider,
+              action: `${provider}.oauth.callback_denied`,
+              policyDecision: 'denied',
+              summary: `${PROVIDER_META[provider].name} OAuth authorization denied: ${error}`,
+            });
+            return {
+              ok: false,
+              redirectUrl: `${frontendBase}/?tab=login&oauthError=${encodeURIComponent(msg)}`,
+            };
+          }
+          if (!code || !state) {
+            return {
+              ok: false,
+              redirectUrl: `${frontendBase}/?tab=login&oauthError=${encodeURIComponent(
+                'Missing required OAuth "code" or "state" parameter.',
+              )}`,
+            };
+          }
+          const cbResult = await adapter.handleOAuthCallback(userId, code, state);
+          if (!cbResult.ok) {
+            return {
+              ok: false,
+              redirectUrl: `${frontendBase}/?tab=login&oauthError=${encodeURIComponent(
+                cbResult.error ?? 'OAuth callback failed.',
+              )}`,
+            };
+          }
           return {
-            ok: false,
-            redirectUrl: `${frontendBase}/?tab=login&oauthError=${encodeURIComponent(msg)}`,
+            ok: true,
+            redirectUrl: buildRedirectWithParams(frontendBase, cbResult.returnTo, {
+              connected: provider,
+            }),
           };
-        }
-        if (!code || !state) {
-          return {
-            ok: false,
-            redirectUrl: `${frontendBase}/?tab=login&oauthError=${encodeURIComponent(
-              'Missing required OAuth "code" or "state" parameter.',
-            )}`,
-          };
-        }
-        const cbResult = await adapter.handleOAuthCallback(userId, code, state);
-        if (!cbResult.ok) {
-          return {
-            ok: false,
-            redirectUrl: `${frontendBase}/?tab=login&oauthError=${encodeURIComponent(
-              cbResult.error ?? 'OAuth callback failed.',
-            )}`,
-          };
-        }
-        return {
-          ok: true,
-          redirectUrl: buildRedirectWithParams(frontendBase, cbResult.returnTo, {
-            connected: provider,
-          }),
-        };
-      },
-    });
-    callbackMode = loopback.callbackMode;
-    callbackNote = loopback.note;
+        },
+      });
+      callbackMode = loopback.callbackMode;
+      callbackNote = loopback.note;
+    } else if (parsedRedirectPort === config.port) {
+      callbackMode = 'auto';
+      callbackNote = null;
+    }
   }
 
   const statusCode =

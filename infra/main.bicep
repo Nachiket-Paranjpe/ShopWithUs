@@ -29,6 +29,16 @@ param zeptoRedirectUri string = ''
 @secure()
 param olaMapsApiKey string = ''
 
+@description('Optional email OTP provider for Azure (e.g. brevo or resend).')
+param emailProvider string = ''
+
+@description('Optional email OTP API key.')
+@secure()
+param emailApiKey string = ''
+
+@description('Optional verified sender address for email OTP.')
+param emailFrom string = ''
+
 var abbrs = {
   resourceGroup: 'rg-'
   containerAppEnv: 'cae-'
@@ -106,6 +116,9 @@ module containerApp 'modules/container-app.bicep' = {
     zeptoClientId: zeptoClientId
     zeptoRedirectUri: zeptoRedirectUri
     olaMapsApiKey: olaMapsApiKey
+    emailProvider: emailProvider
+    emailApiKey: emailApiKey
+    emailFrom: emailFrom
   }
 }
 

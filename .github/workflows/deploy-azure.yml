@@ -75,7 +75,11 @@ jobs:
             --template-file infra/main.bicep \
             --parameters environmentName=staging \
               containerImage="${{ needs.build-and-push.outputs.image }}" \
-              vaultKey="${{ secrets.QUICKSYNC_VAULT_KEY }}"
+              vaultKey="${{ secrets.QUICKSYNC_VAULT_KEY }}" \
+              zeptoRedirectUri="http://localhost/callback" \
+              emailProvider="${{ vars.EMAIL_PROVIDER }}" \
+              emailApiKey="${{ secrets.EMAIL_API_KEY }}" \
+              emailFrom="${{ vars.EMAIL_FROM }}"
       - name: Deploy Staging Revision
         run: |
           az deployment sub create \
@@ -84,4 +88,8 @@ jobs:
             --template-file infra/main.bicep \
             --parameters environmentName=staging \
               containerImage="${{ needs.build-and-push.outputs.image }}" \
-              vaultKey="${{ secrets.QUICKSYNC_VAULT_KEY }}"
+              vaultKey="${{ secrets.QUICKSYNC_VAULT_KEY }}" \
+              zeptoRedirectUri="http://localhost/callback" \
+              emailProvider="${{ vars.EMAIL_PROVIDER }}" \
+              emailApiKey="${{ secrets.EMAIL_API_KEY }}" \
+              emailFrom="${{ vars.EMAIL_FROM }}"

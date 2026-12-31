@@ -17,6 +17,10 @@ param zeptoClientId string
 param zeptoRedirectUri string
 @secure()
 param olaMapsApiKey string
+param emailProvider string = ''
+@secure()
+param emailApiKey string = ''
+param emailFrom string = ''
 
 resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' existing = {
   name: logAnalyticsName
@@ -53,6 +57,15 @@ var olaSecret = empty(olaMapsApiKey)
       }
     ]
 
+var emailSecret = empty(emailApiKey)
+  ? []
+  : [
+      {
+        name: 'email-api-key'
+        value: emailApiKey
+      }
+    ]
+
 resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
   name: appName
   location: location
@@ -67,7 +80,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
     managedEnvironmentId: containerAppsEnv.id
     configuration: {
       activeRevisionsMode: 'Multiple'
-      secrets: concat(baseSecrets, olaSecret)
+      secrets: concat(baseSecrets, olaSecret, emailSecret)
       ingress: {
         external: true
         targetPort: 3001
@@ -98,12 +111,27 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
               { name: 'CORS_ORIGINS', value: 'https://${appName}.${containerAppsEnv.properties.defaultDomain}' }
               { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsightsConnectionString }
               { name: 'ZEPTO_CLIENT_ID', value: zeptoClientId }
-              { name: 'ZEPTO_REDIRECT_URI', value: empty(zeptoRedirectUri) ? 'https://${appName}.${containerAppsEnv.properties.defaultDomain}/api/connections/zepto/auth/callback' : zeptoRedirectUri }
+              { name: 'ZEPTO_REDIRECT_URI', value: empty(zeptoRedirectUri) ? 'http://localhost/callback' : zeptoRedirectUri }
             ],
             empty(olaMapsApiKey)
               ? []
               : [
                   { name: 'OLA_MAPS_API_KEY', secretRef: 'ola-maps-api-key' }
+                ],
+            empty(emailProvider)
+              ? []
+              : [
+                  { name: 'EMAIL_PROVIDER', value: emailProvider }
+                ],
+            empty(emailApiKey)
+              ? []
+              : [
+                  { name: 'EMAIL_API_KEY', secretRef: 'email-api-key' }
+                ],
+            empty(emailFrom)
+              ? []
+              : [
+                  { name: 'EMAIL_FROM', value: emailFrom }
                 ]
           )
           probes: [

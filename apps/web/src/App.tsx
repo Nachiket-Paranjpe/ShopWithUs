@@ -721,18 +721,6 @@ export function App() {
                   className="inline-flex h-[44px] items-center gap-2 rounded-xl px-3 text-xs font-extrabold"
                 >
                   <span className="whitespace-nowrap">{authUser.fullName}</span>
-                  {authUser.authMode === 'password' && (
-                    <>
-                      <span aria-hidden="true" className="h-3.5 w-px bg-white/30" />
-                      <button
-                        type="button"
-                        onClick={() => setAccountModalOpen(true)}
-                        className="whitespace-nowrap underline-offset-2 transition hover:underline"
-                      >
-                        {authUser.twoFactorEnabled ? '2FA On' : '2FA'}
-                      </button>
-                    </>
-                  )}
                   <span aria-hidden="true" className="h-3.5 w-px bg-white/30" />
                   <button
                     type="button"
