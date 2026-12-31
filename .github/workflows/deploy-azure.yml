@@ -94,7 +94,7 @@ jobs:
       - name: Deploy Staging Revision
         run: |
           az deployment sub create \
-            --name "shopwithus-staging-deploy" \
+            --name "shopwithus-staging-${{ github.run_id }}" \
             --location centralindia \
             --template-file infra/main.bicep \
             --parameters environmentName=staging \
