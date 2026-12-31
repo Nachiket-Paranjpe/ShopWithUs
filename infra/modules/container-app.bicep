@@ -79,6 +79,24 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
         targetPort: 3001
         allowInsecure: false
         transport: 'http'
+        corsPolicy: {
+          allowedOrigins: [
+            'https://shopwithus.sequoiapartners.com'
+            'https://${frontendAppName}.${containerAppsEnv.properties.defaultDomain}'
+          ]
+          allowedMethods: [
+            'GET'
+            'POST'
+            'PUT'
+            'PATCH'
+            'DELETE'
+            'OPTIONS'
+          ]
+          allowedHeaders: [
+            '*'
+          ]
+          allowCredentials: true
+        }
       }
     }
     template: {
